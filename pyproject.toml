@@ -1,0 +1,57 @@
+# The package's name, Python version and dependencies live here; setup.py holds the
+# rest of its metadata (the fields listed in `dynamic`). The release action builds
+# the package with `python3 setup.py sdist bdist_wheel`, and setuptools reads both.
+#
+# uv manages the development environment, locked in uv.lock. Set it up with
+# `uv sync`, and run tools with `uv run`, such as `uv run pytest tests/`.
+# After changing dependencies, run `uv lock` and commit uv.lock.
+
+[project]
+name = "statsig_ai"
+requires-python = ">=3.10"
+dependencies = [
+    "requests",
+    "statsig-python-core>=0.19.4",
+    "opentelemetry-api",
+    "opentelemetry-sdk",
+    "opentelemetry-exporter-otlp-proto-http",
+    "typing-extensions>=4.1.0",
+    "tqdm",
+]
+dynamic = [
+    "version",
+    "description",
+    "readme",
+    "authors",
+    "urls",
+    "license",
+    "classifiers",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest",
+    "pytest-httpserver",
+    "werkzeug",
+    "statsig-python-core>=0.19.4",
+    "pytest-asyncio",
+    "openai",
+    "anthropic",
+]
+
+[dependency-groups]
+dev = [
+    "statsig_ai[test]",
+    "python-dotenv",
+    "setuptools",
+    "pylint",
+    "mypy",
+    "types-tqdm",
+]
+
+[tool.uv]
+# Install this package into the environment (editable), though there is no
+# [build-system] table: uv builds it with setuptools from setup.py.
+package = true
+# Resolve only packages uploaded at least 7 days ago.
+exclude-newer = "7 days"
