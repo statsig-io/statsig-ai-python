@@ -13,11 +13,10 @@ from opentelemetry.context import Context
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import StatusCode, format_span_id
+from opentelemetry.trace import StatusCode
 
 from statsig_ai import GenAICaptureOptions, WrapOpenAIOptions, wrap_openai
 from statsig_ai.otel.singleton import OtelSingleton
-from statsig_ai.wrappers import span_telemetry
 
 from exception_assertions import assert_exception_details, assert_only_the_exception_type
 from mock_openai import AsyncMockOpenAI, MockOpenAI
@@ -190,19 +189,10 @@ class StartAttributesRecorder(SpanProcessor):
         self.by_span_id[span.context.span_id] = dict(span.attributes or {})
 
 
-class FakeStatsig:
-    def __init__(self) -> None:
-        self.events: List[Dict[str, str]] = []
-
-    def log_event(self, _user, _event_name, _value, metadata) -> None:
-        self.events.append(metadata)
-
-
 class Tracing:
     def __init__(self, exporter: InMemorySpanExporter, starts: StartAttributesRecorder) -> None:
         self._exporter = exporter
         self.starts = starts
-        self.statsig = FakeStatsig()
 
     def spans(self) -> List[ReadableSpan]:
         return list(self._exporter.get_finished_spans())
@@ -217,20 +207,13 @@ class Tracing:
     def attrs(self, span: ReadableSpan) -> Dict[str, Any]:
         return dict(span.attributes or {})
 
-    def event(self, span: ReadableSpan) -> Dict[str, str]:
-        span_id = format_span_id(span.context.span_id)
-        [metadata] = [e for e in self.statsig.events if e["span.span_id"] == span_id]
-        return metadata
-
     def json(self, span: ReadableSpan, key: str) -> Any:
-        """Reads a JSON attribute from the span, and checks its gen_ai event has the same."""
-        value = self.attrs(span)[key]
-        assert self.event(span)[key] == value
-        return json.loads(value)
+        """Reads a JSON attribute from the span."""
+        return json.loads(self.attrs(span)[key])
 
 
 @pytest.fixture
-def tracing(monkeypatch: pytest.MonkeyPatch):
+def tracing():
     exporter = InMemorySpanExporter()
     starts = StartAttributesRecorder()
     provider = TracerProvider()
@@ -240,7 +223,6 @@ def tracing(monkeypatch: pytest.MonkeyPatch):
     original_instance = OtelSingleton._instance
     OtelSingleton._instance = OtelSingleton(provider)
     result = Tracing(exporter, starts)
-    monkeypatch.setattr(span_telemetry, "get_statsig_instance_for_logging", lambda: result.statsig)
 
     yield result
 
@@ -377,7 +359,6 @@ def test_responses_stream_records_the_final_response(tracing, read, expected):
     assert tracing.json(span, OUTPUT) == EXPECTED_RESPONSE_OUTPUT
     assert tracing.json(span, "gen_ai.tool.definitions") == TOOLS
     assert "choices" not in attrs
-    assert tracing.event(span)["gen_ai.usage.output_tokens"] == "8"
 
 
 def test_responses_stream_span_ends_when_the_stream_has_been_read(tracing):
@@ -396,7 +377,7 @@ def test_responses_stream_span_ends_when_the_stream_has_been_read(tracing):
     assert events[-1].type == "response.completed"
     assert len(mock.responses.calls) == 1
     assert mock.responses.streams[0].closed
-    assert len(tracing.statsig.events) == 1
+    assert len(tracing.model_spans()) == 1
 
 
 def test_responses_stream_closed_early_ends_the_span_without_the_output(tracing):
@@ -424,7 +405,9 @@ def test_responses_stream_request_failure_fails_the_span(tracing, read):
     assert span.status.description == "bad model"
     assert tracing.json(span, SYSTEM) == EXPECTED_RESPONSES_SYSTEM
     assert tracing.json(span, INPUT) == EXPECTED_INPUT
-    assert tracing.event(span)["exception.type"] == "RuntimeError"
+    [exception] = span.events
+    assert exception.name == "exception"
+    assert (exception.attributes or {})["exception.type"] == "RuntimeError"
 
 
 @pytest.mark.parametrize("parse", [responses_parse, responses_parse_async])
@@ -449,7 +432,7 @@ def test_responses_parse_is_traced(tracing, parse):
 # ---------- custom_attributes and max_json_chars ----------
 
 
-def test_custom_attributes_are_set_on_every_span_and_event(tracing):
+def test_custom_attributes_are_set_on_every_span(tracing):
     client = wrapped(
         MockOpenAI(response=RESPONSE),
         custom_attributes={"app.team": "growth", "app.retries": 2, "gen_ai.provider.name": "x"},
@@ -469,9 +452,6 @@ def test_custom_attributes_are_set_on_every_span_and_event(tracing):
         assert attrs["gen_ai.provider.name"] == "openai"
         started = tracing.starts.by_span_id[span.context.span_id]
         assert started["app.team"] == "growth"
-        event = tracing.event(span)
-        assert event["app.team"] == "growth"
-        assert event["app.retries"] == "2"
 
 
 def test_max_json_chars_caps_json_attributes(tracing):
@@ -489,7 +469,6 @@ def test_max_json_chars_caps_json_attributes(tracing):
     attrs = tracing.attrs(span)
     assert attrs[INPUT] == full[:50] + "…(truncated)"
     assert attrs[f"{INPUT}_len"] == len(full)
-    assert tracing.event(span)[INPUT] == attrs[INPUT]
 
 
 def test_json_attributes_are_capped_at_40000_chars_by_default(tracing):
@@ -528,7 +507,6 @@ def test_image_generation_records_image_attributes_and_usage(tracing, generate):
     assert attrs["gen_ai.usage.input_tokens"] == 12
     assert attrs["gen_ai.usage.output_tokens"] == 4160
     assert attrs["statsig.gen_ai.usage.total_tokens"] == 4172
-    assert tracing.event(span)["statsig.gen_ai.images.size"] == "1024x1024"
     assert tracing.json(span, INPUT) == [
         {"role": "user", "parts": [{"type": "text", "content": "A cat"}]}
     ]
@@ -585,9 +563,9 @@ def test_failed_calls_record_exception_details_only_on_opt_in(
 
     span = tracing.model_span()
     if records_details:
-        assert_exception_details(span, tracing.event(span), error)
+        assert_exception_details(span, error)
     else:
-        assert_only_the_exception_type(span, tracing.event(span), error)
+        assert_only_the_exception_type(span, error)
 
 
 @pytest.mark.parametrize("capture, records_details", EXCEPTION_CAPTURE_CASES)
@@ -604,9 +582,9 @@ def test_streams_that_fail_record_exception_details_only_on_opt_in(
 
     span = tracing.model_span()
     if records_details:
-        assert_exception_details(span, tracing.event(span), error)
+        assert_exception_details(span, error)
     else:
-        assert_only_the_exception_type(span, tracing.event(span), error)
+        assert_only_the_exception_type(span, error)
 
 
 # ---------- Messages on failed and streamed calls ----------
@@ -624,7 +602,6 @@ def test_failed_calls_record_input_messages_and_system_instructions(tracing, cal
     assert tracing.json(span, INPUT) == EXPECTED_INPUT
     assert tracing.json(span, SYSTEM) == EXPECTED_CHAT_SYSTEM
     assert OUTPUT not in tracing.attrs(span)
-    assert tracing.event(span)["span.status_code"] == "ERROR"
 
 
 @pytest.mark.parametrize("read", [chat_stream, chat_stream_async])
@@ -712,9 +689,8 @@ def test_streamed_output_is_left_out_when_output_capture_is_off(tracing, capture
     assert len(spans) == 3
     for span in spans:
         attrs = tracing.attrs(span)
-        event = tracing.event(span)
         for key in [OUTPUT, "choices"]:
-            assert key not in attrs and key not in event
+            assert key not in attrs
         assert "gen_ai.usage.output_tokens" in attrs
 
 

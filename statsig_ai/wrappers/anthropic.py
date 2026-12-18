@@ -54,7 +54,7 @@ _ABORTED = "Request was aborted."
 
 def wrap_anthropic(client: T, options: Optional[WrapOpenAIOptions] = None) -> T:
     """Records each `messages.create` (including `stream=True`) and `messages.stream` call of an
-    `Anthropic` or `AsyncAnthropic` client as a span and a `statsig::gen_ai` event.
+    `Anthropic` or `AsyncAnthropic` client as a span.
 
     Returns the client unchanged, with a warning, if it has no `messages.create`.
     """
@@ -132,9 +132,7 @@ class AnthropicMessagesWrapper(_Proxy):
         attrs = _request_attributes(source_name, params, self._options)
         model = attrs.get("gen_ai.request.model")
         span_name = f"chat {model if model is not None else 'unknown'}"
-        return start_gen_ai_span(
-            _get_tracer(), span_name, _PROVIDER_NAME, attrs, self._wrap_options
-        )
+        return start_gen_ai_span(_get_tracer(), span_name, attrs, self._wrap_options)
 
 
 class _TracedMessageStreamManager(_Proxy):

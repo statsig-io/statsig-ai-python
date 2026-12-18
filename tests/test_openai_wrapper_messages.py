@@ -1,6 +1,6 @@
 import asyncio
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 import pytest
 from openai.types.chat import ChatCompletion
@@ -10,7 +10,6 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from statsig_ai import GenAICaptureOptions, WrapOpenAIOptions, wrap_openai
 from statsig_ai.otel.singleton import OtelSingleton
-from statsig_ai.wrappers import span_telemetry
 
 from mock_openai import DefaultMockResponses, MockOpenAI
 
@@ -20,34 +19,22 @@ SYSTEM = "gen_ai.system_instructions"
 MESSAGE_ATTRS = [INPUT, OUTPUT, SYSTEM]
 
 
-class FakeStatsig:
-    def __init__(self) -> None:
-        self.events: List[Dict[str, str]] = []
-
-    def log_event(self, _user, _event_name, _value, metadata) -> None:
-        self.events.append(metadata)
-
-
 class Tracing:
     def __init__(self, exporter: InMemorySpanExporter) -> None:
         self._exporter = exporter
-        self.statsig = FakeStatsig()
 
-    def only_span_and_event(self):
+    def only_span_attrs(self) -> Dict[str, Any]:
         spans = self._exporter.get_finished_spans()
         assert len(spans) == 1
-        assert len(self.statsig.events) == 1
-        return dict(spans[0].attributes or {}), self.statsig.events[0]
+        return dict(spans[0].attributes or {})
 
     def messages(self, key: str) -> Any:
-        """Reads a message attribute from the span, and checks the gen_ai event has the same."""
-        attrs, metadata = self.only_span_and_event()
-        assert metadata[key] == attrs[key]
-        return json.loads(attrs[key])
+        """Reads a message attribute from the span."""
+        return json.loads(self.only_span_attrs()[key])
 
 
 @pytest.fixture
-def tracing(monkeypatch: pytest.MonkeyPatch):
+def tracing():
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -55,7 +42,6 @@ def tracing(monkeypatch: pytest.MonkeyPatch):
     original_instance = OtelSingleton._instance
     OtelSingleton._instance = OtelSingleton(provider)
     result = Tracing(exporter)
-    monkeypatch.setattr(span_telemetry, "get_statsig_instance_for_logging", lambda: result.statsig)
 
     yield result
 
@@ -234,12 +220,12 @@ def test_text_completions_are_recorded_in_the_gen_ai_format(tracing):
 def test_embeddings_record_input_but_no_output_messages(tracing):
     wrapped(MockOpenAI()).embeddings.create(model="text-embedding-3-small", input="Embed this")
 
-    attrs, metadata = tracing.only_span_and_event()
+    attrs = tracing.only_span_attrs()
     assert tracing.messages(INPUT) == [
         {"role": "user", "parts": [{"type": "text", "content": "Embed this"}]}
     ]
-    assert OUTPUT not in attrs and OUTPUT not in metadata
-    assert SYSTEM not in attrs and SYSTEM not in metadata
+    assert OUTPUT not in attrs
+    assert SYSTEM not in attrs
 
 
 def test_system_instructions_are_left_out_when_the_request_has_none(tracing):
@@ -247,8 +233,8 @@ def test_system_instructions_are_left_out_when_the_request_has_none(tracing):
         model="gpt-4", messages=[{"role": "user", "content": "hi"}]
     )
 
-    attrs, metadata = tracing.only_span_and_event()
-    assert SYSTEM not in attrs and SYSTEM not in metadata
+    attrs = tracing.only_span_attrs()
+    assert SYSTEM not in attrs
     assert tracing.messages(INPUT) == [
         {"role": "user", "parts": [{"type": "text", "content": "hi"}]}
     ]
@@ -274,6 +260,5 @@ def test_capture_options_gate_each_message_attribute(tracing, capture, expected)
         ],
     )
 
-    attrs, metadata = tracing.only_span_and_event()
+    attrs = tracing.only_span_attrs()
     assert [key for key in MESSAGE_ATTRS if key in attrs] == expected
-    assert [key for key in MESSAGE_ATTRS if key in metadata] == expected

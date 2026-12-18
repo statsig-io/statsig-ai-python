@@ -49,7 +49,6 @@ from statsig_ai.otel.conventions import (
 )
 from statsig_ai.otel.environment_context import get_environment_span_attrs_from_context
 from statsig_ai.otel.singleton import OtelSingleton
-from statsig_ai.wrappers import span_telemetry
 from mock_openai import MockOpenAI
 from mock_scrapi import MockScrapi
 
@@ -80,6 +79,7 @@ def eval_setup(httpserver: HTTPServer, monkeypatch):
 
             req_json = json.loads(data)
             mock_scrapi.eval_payloads.append(req_json)
+            mock_scrapi.eval_bodies.append(data)
             return Response('{"success": true}', status=200)
         return Response("Not Found", status=404)
 
@@ -2142,7 +2142,6 @@ def tracing(monkeypatch):
     provider = TracerProvider()
     provider.add_span_processor(processor)
     monkeypatch.setattr(OtelSingleton, "_instance", OtelSingleton(provider))
-    monkeypatch.setattr(span_telemetry, "get_statsig_instance_for_logging", lambda: None)
 
     yield _EvalTracing(provider, exporter)
 
@@ -2358,7 +2357,7 @@ def test_eval_marks_the_record_span_as_failed_when_the_task_raises(
     assert record_span.status.status_code == StatusCode.ERROR
     assert record_span.status.description == "Task failed"
     # Record spans keep the exception's message and stack trace.
-    assert_exception_details(record_span, None, error)
+    assert_exception_details(record_span, error)
     assert tracing.children(record.span_id) == []
 
     [payload_record] = mock_scrapi.get_eval_payloads()[0]["results"]
@@ -2494,3 +2493,184 @@ def test_eval_without_tracing_runs_in_the_eval_environment_without_a_trace(
     [payload_record] = mock_scrapi.get_eval_payloads()[0]["results"]
     assert "traceID" not in payload_record and "spanID" not in payload_record
     assert flushes == []
+
+
+# send_content
+
+
+SECRET_DATA = [
+    {
+        "input": {"question": "secret question about an invoice"},
+        "expected": "secret expected",
+        "category": ["billing"],
+        "row_id": "row-0",
+        "notes": "secret note",
+    },
+    {
+        "input": {"question": "secret boom"},
+        "expected": "secret expected 2",
+        "category": "billing",
+        "row_id": "row-1",
+        "notes": "secret note 2",
+    },
+]
+
+
+def _secret_task(input, hook):
+    if "boom" in input["question"]:
+        raise RuntimeError("secret error")
+    hook.report_tokens(12, 3)
+    return "secret output"
+
+
+def _secret_scorer(args):
+    return {"score": 1, "metadata": {"reasoning": "secret reasoning", "judge": {"secret": 1}}}
+
+
+def test_eval_sends_only_scores_and_ids_when_send_content_is_false(eval_setup, run_eval, tracing):
+    mock_scrapi = eval_setup
+
+    result = run_eval(
+        "content eval",
+        data=SECRET_DATA,
+        dataset="golden",
+        task=_secret_task,
+        scorer=_secret_scorer,
+        eval_run_name="scores only",
+        parameters={"model": "gpt-test"},
+        summary_score_fn=lambda results: {"passRate": 0.5},
+        send_content=False,
+    )
+
+    [raw_body] = mock_scrapi.get_eval_bodies()
+    assert b"secret" not in raw_body
+    assert b"invoice" not in raw_body
+    assert b"[Error]" not in raw_body
+
+    first, second = result.results
+    payload = json.loads(raw_body)
+    latency_ms = payload["results"][0].pop("latencyMs")
+    assert isinstance(latency_ms, int) and latency_ms == first.latency_ms
+    assert payload == {
+        "results": [
+            {
+                "input": "",
+                "output": "",
+                "scores": {"Grader": {"score": 1.0}},
+                "error": False,
+                "category": ["billing"],
+                "rowID": "row-0",
+                "traceID": first.trace_id,
+                "spanID": first.span_id,
+                "inputTokens": 12,
+                "outputTokens": 3,
+            },
+            {
+                "input": "",
+                "output": "",
+                "scores": {"Grader": {"score": 0.0}},
+                "error": True,
+                "category": "billing",
+                "rowID": "row-1",
+                "traceID": second.trace_id,
+                "spanID": second.span_id,
+            },
+        ],
+        "name": "scores only",
+        "dataset": "golden",
+        "summaryScores": {"passRate": 0.5},
+        "parameters": {"model": "gpt-test"},
+    }
+    assert first.trace_id and first.span_id and second.trace_id and second.span_id
+
+    # The caller still gets everything back.
+    assert first.input == {"question": "secret question about an invoice"}
+    assert first.expected == "secret expected"
+    assert first.output == "secret output"
+    assert first.scores == {"Grader": 1.0}
+    assert (first.input_tokens, first.output_tokens) == (12, 3)
+    assert second.input == {"question": "secret boom"}
+    assert second.expected == "secret expected 2"
+    assert second.output == "[Error]"
+    assert second.error is True
+    assert result.summary_scores == {"passRate": 0.5}
+
+
+def test_eval_without_content_sends_only_the_fields_that_are_set(eval_setup, run_eval):
+    mock_scrapi = eval_setup
+
+    run_eval(
+        "content eval",
+        data=[{"input": "secret input", "expected": "secret expected"}],
+        task=lambda input: "secret output",
+        scorer={"exact": lambda args: True, "close": lambda args: 0.5},
+        send_content=False,
+    )
+
+    [raw_body] = mock_scrapi.get_eval_bodies()
+    assert b"secret" not in raw_body
+    [record] = json.loads(raw_body)["results"]
+    assert isinstance(record.pop("latencyMs"), int)
+    assert record == {
+        "input": "",
+        "output": "",
+        "scores": {"exact": {"score": 1.0}, "close": {"score": 0.5}},
+        "error": False,
+    }
+
+
+@pytest.mark.parametrize("send_content", [None, True], ids=["not set", "True"])
+def test_eval_sends_input_output_expected_and_scorer_metadata_by_default(
+    eval_setup, run_eval, send_content
+):
+    mock_scrapi = eval_setup
+    options = {} if send_content is None else {"send_content": send_content}
+
+    run_eval(
+        "content eval",
+        data=SECRET_DATA[:1],
+        task=_secret_task,
+        scorer=_secret_scorer,
+        **options,
+    )
+
+    [sent] = mock_scrapi.get_eval_payloads()[0]["results"]
+    assert isinstance(sent.pop("latencyMs"), int)
+    assert sent == {
+        "input": '{"question":"secret question about an invoice"}',
+        "output": "secret output",
+        "scores": {
+            "Grader": {
+                "score": 1.0,
+                "metadata": {"reasoning": "secret reasoning", "judge": '{"secret":1}'},
+            }
+        },
+        "error": False,
+        "expected": "secret expected",
+        "category": ["billing"],
+        "rowID": "row-0",
+        "inputTokens": 12,
+        "outputTokens": 3,
+    }
+
+
+def test_eval_payload_is_the_same_whether_send_content_is_true_or_not_set(
+    eval_setup, monkeypatch
+):
+    mock_scrapi = eval_setup
+    monkeypatch.setattr(eval_module, "_elapsed_ms", lambda start: 7)
+
+    for options in [{}, {"send_content": True}]:
+        Eval(
+            "content eval",
+            data=SECRET_DATA,
+            task=_secret_task,
+            scorer=_secret_scorer,
+            eval_run_name="run",
+            parameters={"model": "gpt-test"},
+            **options,
+        )
+
+    not_set, true = mock_scrapi.get_eval_bodies()
+    assert not_set == true
+    assert b"secret expected" in not_set and b"secret reasoning" in not_set

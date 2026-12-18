@@ -69,9 +69,11 @@ If there's no agent config with that name, `get_agent_config` still returns one.
 
 Messages are only recorded when you opt in with `GenAICaptureOptions` (for example `wrap_openai(OpenAI(), WrapOpenAIOptions(GenAICaptureOptions(capture_all=True)))`). `gen_ai.input.messages`, `gen_ai.output.messages` and `gen_ai.system_instructions` are recorded in the [OpenTelemetry GenAI message format](https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/) (`role` + `parts` such as `text`, `tool_call` and `tool_call_response`). System and developer messages, and the Responses API `instructions`, are recorded as system instructions rather than input messages.
 
+Wrapped model calls and `wrap` spans reach Statsig only as OpenTelemetry spans, through the exporter `initialize_tracing()` sets up or the `global_trace_provider` you pass it. If you send spans through your own OpenTelemetry collector (with `exporter_options=StatsigOTLPTraceExporterOptions(dsn=...)` or your own provider), the collector can remove or mask message content before Statsig receives it. Earlier versions also logged a `statsig::gen_ai` event through the Statsig SDK for every span, with the span's attributes. That event is no longer logged.
+
 `wrap_openai()` traces `chat.completions.create`, `completions.create`, `embeddings.create`, `images.generate`, and the Responses API's `create`, `parse` and `stream`, on sync and async clients. Each call runs with its span active, so spans started during the call, such as HTTP client spans, are its children. Input messages and system instructions are recorded when the call starts, so failed and streamed calls have them too. A streamed call's span ends once you've read the stream to the end, with the streamed output and token usage, or when you close the stream. The span of `responses.stream()` starts when you enter the stream manager, which is when the request is sent.
 
-`WrapOpenAIOptions` also takes `custom_attributes`, which are set on every span the wrapper creates and on its `statsig::gen_ai` event, and `max_json_chars`, the length JSON attributes such as messages are cut to (40,000 by default):
+`WrapOpenAIOptions` also takes `custom_attributes`, which are set on every span the wrapper creates, and `max_json_chars`, the length JSON attributes such as messages are cut to (40,000 by default):
 
 ```python
 openai = wrap_openai(
@@ -96,7 +98,7 @@ openai = wrap_openai(
 
 ### Tracing Gemini calls
 
-`wrap_gemini()` wraps a [google-genai](https://pypi.org/project/google-genai/) `Client`. It records `client.models.generate_content` and `generate_content_stream`, and their async versions on `client.aio.models`, as `generate_content <model>` spans with `gen_ai.provider.name=gcp.gen_ai`, and logs a `statsig::gen_ai` event for each call. It takes the same `WrapOpenAIOptions` as `wrap_openai()`. google-genai isn't a dependency of this SDK, so install it yourself.
+`wrap_gemini()` wraps a [google-genai](https://pypi.org/project/google-genai/) `Client`. It records `client.models.generate_content` and `generate_content_stream`, and their async versions on `client.aio.models`, as `generate_content <model>` spans with `gen_ai.provider.name=gcp.gen_ai`. It takes the same `WrapOpenAIOptions` as `wrap_openai()`. google-genai isn't a dependency of this SDK, so install it yourself.
 
 ```python
 from google import genai
@@ -130,7 +132,7 @@ async def stream_reply() -> None:
 
 ### Tracing Anthropic calls
 
-`wrap_anthropic()` wraps an [anthropic](https://pypi.org/project/anthropic/) `Anthropic` or `AsyncAnthropic` client. It records `client.messages.create`, including `stream=True`, and `client.messages.stream` as `chat <model>` spans with `gen_ai.provider.name=anthropic`, and logs a `statsig::gen_ai` event for each call. It takes the same `WrapOpenAIOptions` as `wrap_openai()`. anthropic isn't a dependency of this SDK, so install it yourself.
+`wrap_anthropic()` wraps an [anthropic](https://pypi.org/project/anthropic/) `Anthropic` or `AsyncAnthropic` client. It records `client.messages.create`, including `stream=True`, and `client.messages.stream` as `chat <model>` spans with `gen_ai.provider.name=anthropic`. It takes the same `WrapOpenAIOptions` as `wrap_openai()`. anthropic isn't a dependency of this SDK, so install it yourself.
 
 ```python
 from anthropic import Anthropic
@@ -186,7 +188,7 @@ async def run_turn(question: str) -> str:
     return response.choices[0].message.content
 ```
 
-Each span records `statsig.span.type=gen_ai`, `statsig.span.gen_ai.type` (`workflow` or `tool`), and the name as `statsig.gen_ai.workflow.name` or `statsig.gen_ai.tool.name`. `tool_type` is recorded as `gen_ai.tool.type`, and `attributes` adds your own. `user` and `activity_id` set the Statsig context for the call, as `statsig_context` does. On a workflow span, `capture_template_variables` decides whether it records the variables of a prompt rendered inside it (see [Tagging calls with a prompt version](#tagging-calls-with-a-prompt-version)). If the function raises, the span records the exception and an `ERROR` status, and the exception is raised again. By default it records only the exception's type; pass `capture_exception_details=True` to record the message and stack trace too (see [Failed calls](#failed-calls)). Like a wrapped model call, each call also logs a `statsig::gen_ai` event with the span's attributes.
+Each span records `statsig.span.type=gen_ai`, `statsig.span.gen_ai.type` (`workflow` or `tool`), and the name as `statsig.gen_ai.workflow.name` or `statsig.gen_ai.tool.name`. `tool_type` is recorded as `gen_ai.tool.type`, and `attributes` adds your own. `user` and `activity_id` set the Statsig context for the call, as `statsig_context` does. On a workflow span, `capture_template_variables` decides whether it records the variables of a prompt rendered inside it (see [Tagging calls with a prompt version](#tagging-calls-with-a-prompt-version)). If the function raises, the span records the exception and an `ERROR` status, and the exception is raised again. By default it records only the exception's type; pass `capture_exception_details=True` to record the message and stack trace too (see [Failed calls](#failed-calls)).
 
 To trace a block of code instead of a function, run it inside `start_workflow`. It opens an `invoke_workflow` span marked `statsig.span.llm_root=1`, and takes `user`, `activity_id`, `attributes`, `capture_template_variables` (see [Tagging calls with a prompt version](#tagging-calls-with-a-prompt-version)) and `capture_exception_details`. It works in sync code and inside `async def`, and an exception raised in the block is recorded on the span and propagates.
 
@@ -270,11 +272,9 @@ with statsig_environment("staging_canary"):
 
 `service_name` (defaults to `OTEL_SERVICE_NAME`, then `SERVICE_NAME`) and `version` are recorded on the resource as `service.name` and `service.version`. The resource also has the three values as `service`, `version` and `environment`, as in the Node SDK.
 
-### The `statsig::gen_ai` event
+### How span attributes are written
 
-Each wrapped model call and `wrap` span also logs a `statsig::gen_ai` event. Its value is the span name, and its metadata has the span's attributes plus `span.name`, `span.trace_id`, `span.span_id` and `duration` (whole milliseconds). Values are written as the Node SDK writes them, so events from both SDKs match. A list, tuple or dict attribute is recorded as compact JSON with non-ASCII text as is, as JavaScript's `JSON.stringify` writes it. It's capped at 40,000 UTF-16 code units (a JavaScript string's length), and its full length is in `<key>_len`. Booleans are written as `true` and `false`, and numbers as JavaScript prints them, for example `1` for `1.0`. An exception's type is recorded as `exception.type` in the metadata, and in an `exception` event on the span. With `capture_exception_details`, its message is also recorded as `exception.message` and `span.status_message` in the metadata, and the span's event is OpenTelemetry's, with the message and stack trace.
-
-The event user's ID is always `statsig-ai-openai-wrapper`. Its custom IDs are the `service`, `version` and `environment` passed to `initialize_tracing` (or, without it, read from the environment variables above), and `statsig.activity_id` from the active `statsig_context`, each only when set. The context's user is recorded in the span attributes, not on the event user.
+Span attributes are written as the Node SDK writes them, so spans from both SDKs match. A list, tuple or dict attribute is recorded as compact JSON with non-ASCII text as is, as JavaScript's `JSON.stringify` writes it. It's capped at `max_json_chars` UTF-16 code units (a JavaScript string's length, 40,000 by default), and its full length is in `<key>_len`. Other values keep their types. An exception is recorded in an `exception` event on the span, not in the span attributes. By default the event holds only `exception.type`; with `capture_exception_details`, it's OpenTelemetry's event, with the message and stack trace (see [Failed calls](#failed-calls)).
 
 ### Tracing evals
 
@@ -398,6 +398,41 @@ Eval(
 ```
 
 The run page shows a Latency column, and a Tokens column when the task reported tokens. Neither is graded. Each result also has them as `latency_ms`, `input_tokens` and `output_tokens`. A record whose task raises sends neither, and a record whose task never calls `report_tokens` sends no tokens. `report_tokens` ignores a call whose counts aren't ints or finite floats of at least 0, and logs a warning.
+
+## Sending only scores
+
+`Eval()` and `EvalAsync()` send each record's input, output and expected value with its scores, plus the metadata your scorers return, so the run page can show them. Pass `send_content=False` to send only scores and IDs. Input and output are then sent as empty strings, and expected values and scorer metadata are left out. The returned results still have everything.
+
+```python
+from statsig_ai import Eval, statsig_dataset
+
+Eval(
+    "support_bot_quality",
+    data=statsig_dataset(
+        "support_cases",
+        lambda row: {"input": row.columns["question"], "expected": row.columns["answer"]},
+    ),
+    task=lambda input: answer(input),
+    scorer={"Correct": lambda args: args.output == args.expected},
+    send_content=False,
+)
+```
+
+Scores, categories, row IDs, trace and span IDs, latency, token counts, the error flag, the run name, parameters and summary scores are still sent. The run page still shows scores, category groups and latency, and two runs sent this way on the same dataset still compare row by row. A run sent without content doesn't line up row by row with one sent with content, because rows are matched on their input and expected value. With tracing initialized, record and scorer spans still go through your OpenTelemetry pipeline, where your collector can scrub them.
+
+## Logging grades from your code
+
+`log_eval_grade(user, prompt_version, score, grader_name, eval_data)` logs a grade as a `statsig::eval_result` event through the Statsig SDK, not as a span, so an OpenTelemetry collector doesn't see it. It sends `eval_data["reasoning"]` and every `eval_data["metadata"]` entry exactly as you pass them. Leave out text you don't want stored in Statsig, such as a judge's reasoning that quotes the user's message.
+
+```python
+statsig_ai.log_eval_grade(
+    user,
+    version,
+    0.8,
+    "helpfulness",
+    {"session_id": session_id, "metadata": {"judge_model": "gpt-5-mini"}},
+)
+```
 
 ## Community
 

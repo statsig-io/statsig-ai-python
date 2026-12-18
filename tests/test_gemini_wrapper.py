@@ -17,6 +17,7 @@ from statsig_ai import (
     GenAICaptureOptions,
     Prompt,
     PromptVersion,
+    StatsigAI,
     StatsigContext,
     StatsigUser,
     WrapOpenAIOptions,
@@ -39,7 +40,7 @@ from statsig_ai.otel.conventions import (
     STATSIG_CTX_KEY_LLM_ROOT,
 )
 from statsig_ai.otel.singleton import OtelSingleton
-from statsig_ai.wrappers import span_telemetry
+from statsig_ai.statsig_ai_base import StatsigAttachConfig
 
 from exception_assertions import assert_exception_details, assert_only_the_exception_type
 from mock_gemini import (
@@ -75,23 +76,20 @@ class StartAttributesRecorder(SpanProcessor):
         self.by_span[span.name] = dict(span.attributes or {})
 
 
-class FakeStatsig:
+class LogEventSpy:
+    """The Statsig instance of a shared StatsigAI. Records every log_event call."""
+
     def __init__(self) -> None:
-        self.logged: List[Tuple[str, str, Dict[str, str]]] = []
+        self.calls: List[Any] = []
 
-    def log_event(self, _user, event_name, value, metadata) -> None:
-        self.logged.append((event_name, value, metadata))
-
-    @property
-    def events(self) -> List[Dict[str, str]]:
-        return [metadata for _, _, metadata in self.logged]
+    def log_event(self, *args: Any, **kwargs: Any) -> None:
+        self.calls.append((args, kwargs))
 
 
 class Tracing:
     def __init__(self, exporter: InMemorySpanExporter, started: StartAttributesRecorder) -> None:
         self.exporter = exporter
         self.started = started
-        self.statsig = FakeStatsig()
 
     def spans(self) -> List[ReadableSpan]:
         return list(self.exporter.get_finished_spans())
@@ -99,21 +97,18 @@ class Tracing:
     def only_span(self) -> ReadableSpan:
         spans = self.spans()
         assert len(spans) == 1
-        assert len(self.statsig.events) == 1
         return spans[0]
 
     def attrs(self) -> Dict[str, Any]:
         return dict(self.only_span().attributes or {})
 
     def json(self, key: str) -> Any:
-        """Reads a JSON attribute from the span, and checks the gen_ai event has the same."""
-        attrs = self.attrs()
-        assert self.statsig.events[0][key] == attrs[key]
-        return json.loads(attrs[key])
+        """Reads a JSON attribute from the span."""
+        return json.loads(self.attrs()[key])
 
 
 @pytest.fixture
-def tracing(monkeypatch: pytest.MonkeyPatch):
+def tracing():
     exporter = InMemorySpanExporter()
     started = StartAttributesRecorder()
     provider = TracerProvider()
@@ -123,12 +118,22 @@ def tracing(monkeypatch: pytest.MonkeyPatch):
     original_instance = OtelSingleton._instance
     OtelSingleton._instance = OtelSingleton(provider)
     result = Tracing(exporter, started)
-    monkeypatch.setattr(span_telemetry, "get_statsig_instance_for_logging", lambda: result.statsig)
 
     yield result
 
     OtelSingleton._instance = original_instance
     provider.shutdown()
+
+
+@pytest.fixture
+def shared_statsig():
+    """A shared StatsigAI attached to a LogEventSpy."""
+    original = StatsigAI._statsig_ai_shared_instance
+    spy = LogEventSpy()
+    StatsigAI.remove_shared()
+    StatsigAI.new_shared(StatsigAttachConfig(statsig=spy))  # type: ignore[arg-type]
+    yield spy
+    StatsigAI._statsig_ai_shared_instance = original
 
 
 def wrapped(
@@ -313,8 +318,6 @@ def test_cached_content_tokens_are_recorded_as_cached_input_tokens(tracing):
     assert attrs["statsig.gen_ai.usage.total_tokens"] == 128
     assert attrs["statsig.gen_ai.usage.input_cached_tokens"] == 100
     assert "statsig.gen_ai.usage.output_reasoning_tokens" not in attrs
-    [metadata] = tracing.statsig.events
-    assert metadata["statsig.gen_ai.usage.input_cached_tokens"] == "100"
 
 
 def test_a_response_without_usage_records_no_token_counts(tracing):
@@ -517,10 +520,8 @@ def test_messages_are_not_recorded_by_default(tracing):
     )
 
     attrs = tracing.attrs()
-    [metadata] = tracing.statsig.events
     for key in CAPTURED_ATTRS:
         assert key not in attrs
-        assert key not in metadata
     assert attrs["gen_ai.usage.input_tokens"] == 9
 
 
@@ -616,7 +617,7 @@ def test_the_span_is_tagged_with_the_active_prompt_version(tracing, capture, inc
 # custom_attributes and max_json_chars
 
 
-def test_custom_attributes_are_set_on_every_span_and_event(tracing):
+def test_custom_attributes_are_set_on_every_span(tracing):
     client = wrap_gemini(
         MockGeminiClient(Behavior(response=text_response("ok"), chunks=STREAM_CHUNKS)),
         WrapOpenAIOptions(
@@ -630,15 +631,13 @@ def test_custom_attributes_are_set_on_every_span_and_event(tracing):
 
     spans = tracing.spans()
     assert len(spans) == 3
-    for span, event in zip(spans, tracing.statsig.events):
+    for span in spans:
         attrs = dict(span.attributes or {})
         assert attrs["app.team"] == "growth"
         assert attrs["app.retries"] == 2
         # The wrapper's own attributes win, as in the Node SDK.
         assert attrs["gen_ai.provider.name"] == "gcp.gen_ai"
         assert tracing.started.by_span[span.name]["app.team"] == "growth"
-        assert event["app.team"] == "growth"
-        assert event["app.retries"] == "2"
 
 
 def test_max_json_chars_caps_json_attributes(tracing):
@@ -656,7 +655,6 @@ def test_max_json_chars_caps_json_attributes(tracing):
     attrs = tracing.attrs()
     assert attrs[INPUT] == full[:50] + "…(truncated)"
     assert attrs[f"{INPUT}_len"] == len(full)
-    assert tracing.statsig.events[0][INPUT] == attrs[INPUT]
 
 
 # Errors
@@ -674,10 +672,7 @@ def assert_failed(tracing: Tracing, error: Exception) -> None:
     assert span.status.description == str(error)
     [exception_event] = [event for event in span.events if event.name == "exception"]
     assert str((exception_event.attributes or {})["exception.type"]).endswith("GeminiAPIError")
-    [metadata] = tracing.statsig.events
-    assert metadata["span.status_code"] == "ERROR"
-    assert metadata["exception.type"] == type(error).__name__
-    assert metadata["exception.message"] == str(error)
+    assert (exception_event.attributes or {})["exception.message"] == str(error)
 
 
 @pytest.mark.parametrize(
@@ -690,7 +685,7 @@ def assert_failed(tracing: Tracing, error: Exception) -> None:
 )
 @pytest.mark.parametrize("stream", [False, True])
 def test_a_failed_call_records_exception_details_only_on_opt_in(
-    tracing, capture, records_details, stream
+    tracing, shared_statsig, capture, records_details, stream
 ):
     error = GeminiAPIError("400 INVALID_ARGUMENT: jane@example.com")
     behavior = (
@@ -704,11 +699,12 @@ def test_a_failed_call_records_exception_details_only_on_opt_in(
         else:
             client.models.generate_content(model="gemini-test", contents="Hi")
 
-    [metadata] = tracing.statsig.events
     if records_details:
-        assert_exception_details(tracing.only_span(), metadata, error)
+        assert_exception_details(tracing.only_span(), error)
     else:
-        assert_only_the_exception_type(tracing.only_span(), metadata, error)
+        assert_only_the_exception_type(tracing.only_span(), error)
+    # The failure reaches Statsig only through the span exporter.
+    assert shared_statsig.calls == []
 
 
 def test_a_failed_call_records_the_error_and_raises_it_again(tracing):
@@ -780,7 +776,7 @@ def test_a_response_that_cannot_be_read_still_returns_and_ends_the_span(tracing,
     assert "Failed to record Gen AI response attributes" in caplog.text
 
 
-# Spans, context and the statsig::gen_ai event
+# Spans and context
 
 
 def test_the_span_is_a_child_of_the_active_span_and_parents_spans_the_call_starts(tracing):
@@ -812,7 +808,7 @@ def test_the_span_is_a_child_of_the_active_span_and_parents_spans_the_call_start
         assert STATSIG_ATTR_SPAN_LLM_ROOT not in (model_span.attributes or {})
 
 
-def test_model_span_and_event_get_the_statsig_context_and_environment(tracing):
+def test_model_span_gets_the_statsig_context_and_environment(tracing):
     client, _ = wrapped(Behavior(response=text_response("ok")))
     user = StatsigUser(user_id="user-123", custom_ids={"org": "acme"})
 
@@ -832,22 +828,18 @@ def test_model_span_and_event_get_the_statsig_context_and_environment(tracing):
 
     # The span starts with them, so span processors see them in on_start.
     started = tracing.started.by_span[span.name]
-    [metadata] = tracing.statsig.events
     for key in [STATSIG_ATTR_SPAN_TYPE, *CONTEXT_KEYS]:
         assert started[key] == attrs[key]
-        assert metadata[key] == attrs[key]
 
 
-def test_model_span_and_event_skip_context_attributes_outside_any_scope(tracing):
+def test_model_span_skips_context_attributes_outside_any_scope(tracing):
     client, _ = wrapped(Behavior(response=text_response("ok")))
 
     client.models.generate_content(model="gemini-test", contents="Hi")
 
     attrs = tracing.attrs()
-    [metadata] = tracing.statsig.events
     for key in CONTEXT_KEYS:
         assert key not in attrs
-        assert key not in metadata
 
 
 def test_the_model_span_is_the_llm_root_unless_the_context_has_a_root(tracing):
@@ -865,27 +857,21 @@ def test_the_model_span_is_the_llm_root_unless_the_context_has_a_root(tracing):
     assert tracing.started.by_span[root.name][STATSIG_ATTR_SPAN_LLM_ROOT] == "1"
     assert STATSIG_ATTR_SPAN_LLM_ROOT not in (inner.attributes or {})
 
-    root_event, inner_event = tracing.statsig.events
-    assert root_event[STATSIG_ATTR_SPAN_LLM_ROOT] == "1"
-    assert STATSIG_ATTR_SPAN_LLM_ROOT not in inner_event
 
-
-def test_each_call_logs_a_gen_ai_event_with_the_span_attributes(tracing):
-    client, _ = wrapped(Behavior(response=FUNCTION_CALL_RESPONSE))
+def test_each_call_logs_no_statsig_event(tracing, shared_statsig):
+    client, _ = wrapped(Behavior(response=FUNCTION_CALL_RESPONSE, chunks=STREAM_CHUNKS))
 
     client.models.generate_content(model="gemini-test", contents=FUNCTION_CALL_CONTENTS)
+    list(client.models.generate_content_stream(model="gemini-test", contents="Hi"))
+    asyncio.run(client.aio.models.generate_content(model="gemini-test", contents="Hi"))
 
-    span = tracing.only_span()
-    [(event_name, value, metadata)] = tracing.statsig.logged
-    assert event_name == "statsig::gen_ai"
-    assert value == "generate_content gemini-test"
-    for key, attr in (span.attributes or {}).items():
-        expected = json.dumps(attr) if isinstance(attr, (list, tuple)) else str(attr)
-        assert metadata[key] == expected, key
-    assert metadata["gen_ai.provider.name"] == "gcp.gen_ai"
-    assert metadata["span.trace_id"] == format(span.context.trace_id, "032x")
-    assert metadata["span.span_id"] == format(span.context.span_id, "016x")
-    assert metadata["span.status_code"] == "OK"
+    # The span attributes reach Statsig only through the span exporter.
+    spans = tracing.spans()
+    assert [span.name for span in spans] == ["generate_content gemini-test"] * 3
+    for span in spans:
+        assert (span.attributes or {})["gen_ai.provider.name"] == "gcp.gen_ai"
+        assert INPUT in (span.attributes or {})
+    assert shared_statsig.calls == []
 
 
 # The wrapped client

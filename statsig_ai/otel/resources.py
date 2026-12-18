@@ -5,10 +5,7 @@ from typing import Optional
 
 @dataclass(frozen=True)
 class StatsigResourceAttributes:
-    """The service, version and environment that initialize_tracing() puts on the tracer resource.
-
-    The statsig::gen_ai event also sends them as custom IDs on its user.
-    """
+    """The service, version and environment that initialize_tracing() puts on the tracer resource."""
 
     service: Optional[str] = None
     version: Optional[str] = None

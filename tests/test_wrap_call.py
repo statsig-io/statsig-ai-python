@@ -1,9 +1,11 @@
 import asyncio
 import inspect
 import json
+import logging
 from typing import Any, Dict, List, Optional
 
 import pytest
+from pytest_httpserver import HTTPServer
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
@@ -14,6 +16,9 @@ from statsig_ai import (
     GenAICaptureOptions,
     Prompt,
     PromptVersion,
+    StatsigAI,
+    StatsigCreateConfig,
+    StatsigOptions,
     StatsigSpanProcessor,
     StatsigUser,
     start_workflow,
@@ -40,34 +45,18 @@ from statsig_ai.otel.conventions import (
     StatsigSpanType,
 )
 from statsig_ai.otel.singleton import OtelSingleton
-from statsig_ai.wrappers import span_telemetry
+from statsig_ai.statsig_ai_base import StatsigAttachConfig
 
 from mock_anthropic import MockAnthropic, stream_events_for
 from mock_openai import DefaultMockResponses, MockOpenAI
-
-
-class FakeStatsig:
-    def __init__(self) -> None:
-        self.events: List[Dict[str, Any]] = []
-
-    def log_event(self, user, event_name, value, metadata) -> None:
-        self.events.append(
-            {"user": user, "event_name": event_name, "value": value, "metadata": metadata}
-        )
-
-    def by_value(self, value: str) -> List[Dict[str, str]]:
-        return [e["metadata"] for e in self.events if e["value"] == value]
-
-    def user_custom_ids(self, value: str) -> Optional[Dict[str, str]]:
-        [user] = [e["user"] for e in self.events if e["value"] == value]
-        return user.custom_ids
+from mock_scrapi import MockScrapi
+from utils import get_test_data_resource
 
 
 class Tracing:
     def __init__(self, processor: StatsigSpanProcessor, exporter: InMemorySpanExporter) -> None:
         self._processor = processor
         self._exporter = exporter
-        self.statsig = FakeStatsig()
 
     def spans(self) -> List[ReadableSpan]:
         self._processor.force_flush()
@@ -82,7 +71,7 @@ class Tracing:
 
 
 @pytest.fixture
-def tracing(monkeypatch: pytest.MonkeyPatch):
+def tracing():
     exporter = InMemorySpanExporter()
     processor = StatsigSpanProcessor(exporter)
     provider = TracerProvider()
@@ -91,12 +80,60 @@ def tracing(monkeypatch: pytest.MonkeyPatch):
     original_instance = OtelSingleton._instance
     OtelSingleton._instance = OtelSingleton(provider)
     result = Tracing(processor, exporter)
-    monkeypatch.setattr(span_telemetry, "get_statsig_instance_for_logging", lambda: result.statsig)
 
     yield result
 
     OtelSingleton._instance = original_instance
     provider.shutdown()
+
+
+class LogEventSpy:
+    """The Statsig instance of a shared StatsigAI. Records every log_event call."""
+
+    def __init__(self) -> None:
+        self.calls: List[Any] = []
+
+    def log_event(self, *args: Any, **kwargs: Any) -> None:
+        self.calls.append((args, kwargs))
+
+
+@pytest.fixture
+def shared_statsig():
+    """A shared StatsigAI attached to a LogEventSpy."""
+    original = StatsigAI._statsig_ai_shared_instance
+    spy = LogEventSpy()
+    StatsigAI.remove_shared()
+    StatsigAI.new_shared(StatsigAttachConfig(statsig=spy))  # type: ignore[arg-type]
+    yield spy
+    StatsigAI._statsig_ai_shared_instance = original
+
+
+@pytest.fixture
+def statsig_server(httpserver: HTTPServer):
+    """A shared StatsigAI that sends its events to a mock /v1/log_event endpoint."""
+    mock_scrapi = MockScrapi(httpserver)
+    mock_scrapi.stub(
+        "/v2/download_config_specs/secret-key.json",
+        response=get_test_data_resource("eval_proj_dcs.json"),
+        method="GET",
+    )
+    mock_scrapi.stub("/v1/log_event", response='{"success": true}', method="POST")
+    options = StatsigOptions(
+        specs_url=mock_scrapi.url_for_endpoint("/v2/download_config_specs"),
+        log_event_url=mock_scrapi.url_for_endpoint("/v1/log_event"),
+    )
+
+    original = StatsigAI._statsig_ai_shared_instance
+    StatsigAI.remove_shared()
+    statsig_ai = StatsigAI.new_shared(
+        StatsigCreateConfig(sdk_key="secret-key", statsig_options=options)
+    )
+    statsig_ai.initialize()
+
+    yield statsig_ai, mock_scrapi
+
+    statsig_ai.shutdown()
+    StatsigAI._statsig_ai_shared_instance = original
 
 
 class AsyncMockOpenAI:
@@ -172,16 +209,6 @@ def test_records_tool_metadata_and_user_attributes_for_sync_functions(tracing):
     assert attrs[STATSIG_ATTR_USER_ID] == "user-123"
     assert attrs[STATSIG_ATTR_CUSTOM_IDS] == json.dumps({"team": "infra"}, separators=(",", ":"))
 
-    [event] = tracing.statsig.events
-    assert event["event_name"] == "statsig::gen_ai"
-    assert event["value"] == "execute_tool"
-    metadata = event["metadata"]
-    assert metadata["statsig.gen_ai.tool.name"] == "search"
-    assert metadata["gen_ai.tool.type"] == "retrieval"
-    assert metadata["custom.attr"] == "provided"
-    assert metadata[STATSIG_ATTR_USER_ID] == "user-123"
-    assert metadata["span.status_code"] == "OK"
-
 
 @pytest.mark.asyncio
 async def test_marks_spans_as_errors_when_wrapped_async_functions_raise(tracing):
@@ -203,12 +230,7 @@ async def test_marks_spans_as_errors_when_wrapped_async_functions_raise(tracing)
     assert attrs["statsig.gen_ai.workflow.name"] == "embedding"
     assert attrs[STATSIG_ATTR_GEN_AI_SPAN_TYPE] == StatsigGenAISpanType.WORKFLOW
     assert [e.name for e in span.events] == ["exception"]
-
-    [event] = tracing.statsig.events
-    assert event["value"] == "invoke_workflow"
-    assert event["metadata"]["statsig.gen_ai.workflow.name"] == "embedding"
-    assert event["metadata"]["span.status_code"] == "ERROR"
-    assert_only_the_exception_type(span, event["metadata"], error)
+    assert_only_the_exception_type(span, error)
 
 
 def test_start_workflow_adds_llm_root_attribute_and_forwards_custom_attributes(tracing):
@@ -224,12 +246,6 @@ def test_start_workflow_adds_llm_root_attribute_and_forwards_custom_attributes(t
     assert attrs[STATSIG_ATTR_SPAN_LLM_ROOT] == STATSIG_SPAN_LLM_ROOT_VALUE
     assert attrs[STATSIG_ATTR_GEN_AI_SPAN_TYPE] == StatsigGenAISpanType.WORKFLOW
     assert attrs["statsig.gen_ai.workflow.name"] == "outer-workflow"
-
-    [event] = tracing.statsig.events
-    assert event["value"] == "invoke_workflow"
-    assert event["metadata"]["statsig.gen_ai.workflow.name"] == "outer-workflow"
-    assert event["metadata"]["env.stage"] == "staging"
-    assert event["metadata"][STATSIG_ATTR_SPAN_LLM_ROOT] == STATSIG_SPAN_LLM_ROOT_VALUE
 
 
 def test_marks_only_llm_calls_made_outside_a_workflow_as_the_llm_root(tracing):
@@ -272,11 +288,6 @@ def test_tags_workflow_spans_with_the_active_version_and_the_variables_rendered_
     assert tool[STATSIG_ATTR_LLM_PROMPT_VERSION_ID] == "version-3"
     assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in tool
 
-    [workflow_event] = tracing.statsig.by_value("invoke_workflow")
-    assert workflow_event[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == '{"input":"Hi"}'
-    [tool_event] = tracing.statsig.by_value("execute_tool")
-    assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in tool_event
-
 
 @pytest.mark.parametrize("options", [{}, {"capture_template_variables": False}])
 def test_wrap_workflow_spans_leave_template_variables_off_without_input_capture(
@@ -296,9 +307,6 @@ def test_wrap_workflow_spans_leave_template_variables_off_without_input_capture(
     workflow = tracing.attrs("invoke_workflow")
     assert workflow[STATSIG_ATTR_LLM_PROMPT_VERSION_ID] == "version-3"
     assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in workflow
-    [workflow_event] = tracing.statsig.by_value("invoke_workflow")
-    assert workflow_event[STATSIG_ATTR_LLM_PROMPT_VERSION_ID] == "version-3"
-    assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in workflow_event
 
 
 @pytest.mark.parametrize("options", [{}, {"capture_template_variables": False}])
@@ -313,8 +321,6 @@ def test_start_workflow_leaves_template_variables_off_without_input_capture(trac
     workflow = tracing.attrs("invoke_workflow")
     assert workflow[STATSIG_ATTR_LLM_PROMPT_VERSION_ID] == "version-3"
     assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in workflow
-    [workflow_event] = tracing.statsig.by_value("invoke_workflow")
-    assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in workflow_event
 
 
 def test_wrap_workflow_spans_record_template_variables_on_opt_in(tracing):
@@ -332,8 +338,6 @@ def test_wrap_workflow_spans_record_template_variables_on_opt_in(tracing):
     assert tracing.attrs("invoke_workflow")[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == (
         '{"input":"Hi"}'
     )
-    [workflow_event] = tracing.statsig.by_value("invoke_workflow")
-    assert workflow_event[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == '{"input":"Hi"}'
 
 
 ANTHROPIC_RESPONSE: Dict[str, Any] = {
@@ -385,8 +389,6 @@ def test_workflow_spans_record_template_variables_when_a_model_call_inside_captu
         "chat gpt-4": '{"input":"Hi"}',
         "agent-turn": '{"input":"Hi"}',
     }
-    [workflow_event] = tracing.statsig.by_value("invoke_workflow")
-    assert workflow_event[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == '{"input":"Hi"}'
 
 
 def test_workflow_spans_follow_input_capture_of_anthropic_calls(tracing):
@@ -435,9 +437,7 @@ def test_capture_template_variables_false_overrides_input_capture(tracing):
         "chat gpt-4": '{"input":"Hi"}',
         "agent-turn": None,
     }
-    [workflow_event] = tracing.statsig.by_value("invoke_workflow")
-    assert workflow_event[STATSIG_ATTR_LLM_PROMPT_VERSION_ID] == "version-3"
-    assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in workflow_event
+    assert tracing.attrs("invoke_workflow")[STATSIG_ATTR_LLM_PROMPT_VERSION_ID] == "version-3"
 
 
 def test_follows_input_capture_in_the_workflows_around_a_model_call_not_beside_it(tracing):
@@ -479,11 +479,6 @@ def test_sets_statsig_context_with_user_and_activity_id(tracing):
         STATSIG_ATTR_ACTIVITY_ID: "activity-789",
     }
 
-    # The event user takes the activity ID passed to wrap(), not the user's custom IDs.
-    [event] = tracing.statsig.events
-    assert event["user"].user_id == "statsig-ai-openai-wrapper"
-    assert event["user"].custom_ids == {STATSIG_ATTR_ACTIVITY_ID: "activity-789"}
-
 
 def test_sets_statsig_context_with_only_activity_id(tracing):
     wrapped = wrap(lambda: "done", type="workflow", name="test-workflow", activity_id="activity-1")
@@ -506,7 +501,6 @@ def test_sets_statsig_context_with_only_user(tracing):
     assert attrs[STATSIG_ATTR_USER_ID] == "user-only-456"
     assert STATSIG_ATTR_ACTIVITY_ID not in attrs
     assert STATSIG_ATTR_CUSTOM_IDS not in attrs
-    assert not tracing.statsig.user_custom_ids("execute_tool")
 
 
 @pytest.mark.asyncio
@@ -533,7 +527,6 @@ async def test_propagates_statsig_context_in_async_wrapped_functions(tracing):
         attrs = tracing.attrs(name)
         assert attrs[STATSIG_ATTR_USER_ID] == "async-user-789"
         assert json.loads(attrs[STATSIG_ATTR_CUSTOM_IDS]) == expected_custom_ids
-        assert tracing.statsig.user_custom_ids(name) == expected_custom_ids
     assert tracing.span("invoke_workflow").status.status_code == StatusCode.OK
 
 
@@ -607,10 +600,9 @@ def test_sync_errors_are_recorded_and_reraised(tracing):
         explode()
 
     span = tracing.span("execute_tool")
-    # Like the Node SDK, the type is only in the event metadata.
+    # Like the Node SDK, the type is only in the exception event.
     assert "exception.type" not in (span.attributes or {})
-    [event] = tracing.statsig.events
-    assert_only_the_exception_type(span, event["metadata"], error)
+    assert_only_the_exception_type(span, error)
 
 
 def test_sync_errors_are_recorded_with_the_message_with_capture_exception_details(tracing):
@@ -624,11 +616,10 @@ def test_sync_errors_are_recorded_with_the_message_with_capture_exception_detail
         explode()
 
     span = tracing.span("execute_tool")
-    # Like the Node SDK, the type and message are only in the event metadata.
+    # Like the Node SDK, the type and message are only in the exception event.
     assert "exception.type" not in (span.attributes or {})
     assert "exception.message" not in (span.attributes or {})
-    [event] = tracing.statsig.events
-    assert_exception_details(span, event["metadata"], error)
+    assert_exception_details(span, error)
 
 
 @pytest.mark.parametrize("capture_exception_details", [None, False, True])
@@ -652,11 +643,10 @@ async def test_async_workflow_errors_record_details_only_on_opt_in(
         await lookup()
 
     span = tracing.span("invoke_workflow")
-    [event] = tracing.statsig.events
     if capture_exception_details:
-        assert_exception_details(span, event["metadata"], error)
+        assert_exception_details(span, error)
     else:
-        assert_only_the_exception_type(span, event["metadata"], error)
+        assert_only_the_exception_type(span, error)
 
 
 @pytest.mark.parametrize("capture_exception_details", [False, True])
@@ -680,11 +670,10 @@ async def test_a_coroutine_returned_by_a_plain_function_records_details_only_on_
         await wrapped()
 
     span = tracing.span("execute_tool")
-    [event] = tracing.statsig.events
     if capture_exception_details:
-        assert_exception_details(span, event["metadata"], error)
+        assert_exception_details(span, error)
     else:
-        assert_only_the_exception_type(span, event["metadata"], error)
+        assert_only_the_exception_type(span, error)
 
 
 def test_start_workflow_records_exceptions_and_lets_them_propagate(tracing):
@@ -695,8 +684,7 @@ def test_start_workflow_records_exceptions_and_lets_them_propagate(tracing):
 
     span = tracing.span("invoke_workflow")
     assert [e.name for e in span.events] == ["exception"]
-    [event] = tracing.statsig.events
-    assert_only_the_exception_type(span, event["metadata"], error)
+    assert_only_the_exception_type(span, error)
 
 
 def test_start_workflow_records_the_message_with_capture_exception_details(tracing):
@@ -706,8 +694,7 @@ def test_start_workflow_records_the_message_with_capture_exception_details(traci
             raise error
 
     span = tracing.span("invoke_workflow")
-    [event] = tracing.statsig.events
-    assert_exception_details(span, event["metadata"], error)
+    assert_exception_details(span, error)
 
 
 def test_start_workflow_sets_the_statsig_context(tracing):
@@ -722,7 +709,6 @@ def test_start_workflow_sets_the_statsig_context(tracing):
         attrs = tracing.attrs(name)
         assert attrs[STATSIG_ATTR_USER_ID] == "user-1"
         assert json.loads(attrs[STATSIG_ATTR_CUSTOM_IDS]) == expected_custom_ids
-        assert tracing.statsig.user_custom_ids(name) == {STATSIG_ATTR_ACTIVITY_ID: "activity-1"}
 
 
 @pytest.mark.asyncio
@@ -761,29 +747,112 @@ def test_wrap_spans_get_the_environment_and_user_context(tracing):
     attrs = tracing.attrs("execute_tool")
     assert attrs[STATSIG_ATTR_ENVIRONMENT] == "staging"
     assert attrs[STATSIG_ATTR_USER_ID] == "ctx-user"
-    [event] = tracing.statsig.events
-    assert event["metadata"][STATSIG_ATTR_ENVIRONMENT] == "staging"
-    assert event["metadata"][STATSIG_ATTR_USER_ID] == "ctx-user"
-    assert json.loads(event["metadata"][STATSIG_ATTR_CUSTOM_IDS]) == {"org": "acme"}
+    assert json.loads(attrs[STATSIG_ATTR_CUSTOM_IDS]) == {"org": "acme"}
 
 
-def test_logs_one_gen_ai_event_per_call(tracing):
+def test_logs_no_gen_ai_event_per_call(tracing, shared_statsig):
     client = wrap_openai(MockOpenAI())
     lookup = wrap(lambda: ask(client, "gpt-4"), type="tool", name="lookup")
 
     lookup()
     lookup()
 
-    assert [(e["event_name"], e["value"]) for e in tracing.statsig.events] == [
-        ("statsig::gen_ai", "chat gpt-4"),
-        ("statsig::gen_ai", "execute_tool"),
-        ("statsig::gen_ai", "chat gpt-4"),
-        ("statsig::gen_ai", "execute_tool"),
+    # Each call is only a span. Only model call spans name a provider.
+    spans = tracing.spans()
+    assert [span.name for span in spans] == [
+        "chat gpt-4",
+        "execute_tool",
+        "chat gpt-4",
+        "execute_tool",
     ]
-    # Only model call events name a provider.
-    [model_event, tool_event, *_] = tracing.statsig.events
-    assert model_event["metadata"]["gen_ai.provider.name"] == "openai"
-    assert "gen_ai.provider.name" not in tool_event["metadata"]
+    model, tool, *_ = spans
+    assert (model.attributes or {})["gen_ai.provider.name"] == "openai"
+    assert "gen_ai.provider.name" not in (tool.attributes or {})
+    assert shared_statsig.calls == []
+
+
+def test_sends_span_attributes_only_through_the_span_exporter_not_as_statsig_events(
+    tracing, statsig_server
+):
+    statsig_ai, mock_scrapi = statsig_server
+    client = openai_client(GenAICaptureOptions(capture_all=True))
+    failing_client = wrap_openai(
+        MockOpenAI(error=RuntimeError("rate limited")),
+        WrapOpenAIOptions(GenAICaptureOptions(capture_all=True)),
+    )
+
+    def fails():
+        raise RuntimeError("bad news")
+
+    def turn():
+        wrap(lambda: "ok", type="tool", name="lookup")()
+        client.chat.completions.create(
+            model="gpt-test", messages=[{"role": "user", "content": "Is checkout on?"}]
+        )
+        with pytest.raises(RuntimeError, match="rate limited"):
+            ask(failing_client, "gpt-fail")
+        with pytest.raises(RuntimeError, match="bad news"):
+            wrap(fails, type="tool", name="fails")()
+        with pytest.raises(RuntimeError, match="bad news"):
+            wrap(fails, type="tool", name="fails_with_details", capture_exception_details=True)()
+
+    wrap(turn, type="workflow", name="agent-turn", attributes={"custom.attr": "provided"})()
+    with pytest.raises(KeyError):
+        with start_workflow("failed-turn", capture_exception_details=True):
+            raise KeyError("missing")
+
+    spans = tracing.spans()
+    assert sorted(span.name for span in spans) == [
+        "chat gpt-fail",
+        "chat gpt-test",
+        "execute_tool",
+        "execute_tool",
+        "execute_tool",
+        "invoke_workflow",
+        "invoke_workflow",
+    ]
+    # The content is on the spans, for the exporter.
+    assert "Is checkout on?" in tracing.attrs("chat gpt-test")["gen_ai.input.messages"]
+    [turn_span] = [
+        span
+        for span in spans
+        if (span.attributes or {}).get("statsig.gen_ai.workflow.name") == "agent-turn"
+    ]
+    assert (turn_span.attributes or {})["custom.attr"] == "provided"
+    # So are the failures, with the message only where it was opted in.
+    failed = sorted(
+        (
+            span.name,
+            (span.attributes or {}).get("statsig.gen_ai.tool.name")
+            or (span.attributes or {}).get("statsig.gen_ai.workflow.name"),
+            span.status.description,
+        )
+        for span in spans
+        if span.status.status_code == StatusCode.ERROR
+    )
+    assert failed == [
+        ("chat gpt-fail", None, "rate limited"),
+        ("execute_tool", "fails", None),
+        ("execute_tool", "fails_with_details", "bad news"),
+        ("invoke_workflow", "failed-turn", "'missing'"),
+    ]
+
+    statsig_ai.flush_events()
+    assert mock_scrapi.get_logged_events() == []
+
+
+def test_does_not_warn_about_a_missing_shared_statsig_ai_when_a_span_ends(tracing, caplog):
+    original = StatsigAI._statsig_ai_shared_instance
+    StatsigAI.remove_shared()
+    try:
+        with caplog.at_level(logging.WARNING):
+            wrap(lambda: "ok", type="tool", name="lookup")()
+            ask(openai_client(GenAICaptureOptions()), "gpt-4")
+    finally:
+        StatsigAI._statsig_ai_shared_instance = original
+
+    assert len(tracing.spans()) == 2
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
 def test_model_calls_inside_a_workflow_are_its_children(tracing):

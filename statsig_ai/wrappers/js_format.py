@@ -1,4 +1,4 @@
-"""Writes values the way the Node SDK does, so gen_ai events from both SDKs match.
+"""Writes values the way the Node SDK does, so span attributes from both SDKs match.
 
 `js_json_stringify` is JavaScript's `JSON.stringify`, `js_string` is `String()`, and
 `utf16_length` and `utf16_slice` are a JavaScript string's `length` and `slice()`.

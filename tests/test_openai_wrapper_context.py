@@ -1,5 +1,5 @@
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 import pytest
 from opentelemetry import context as otel_context
@@ -25,7 +25,6 @@ from statsig_ai.otel.conventions import (
     STATSIG_CTX_KEY_LLM_ROOT,
 )
 from statsig_ai.otel.singleton import OtelSingleton
-from statsig_ai.wrappers import span_telemetry
 
 from mock_openai import MockOpenAI
 
@@ -40,18 +39,8 @@ class StartAttributesRecorder(SpanProcessor):
         self.by_span[span.name] = dict(span.attributes or {})
 
 
-class FakeStatsig:
-    def __init__(self) -> None:
-        self.events: List[Dict[str, str]] = []
-        self.users: List[StatsigUser] = []
-
-    def log_event(self, user, _event_name, _value, metadata) -> None:
-        self.events.append(metadata)
-        self.users.append(user)
-
-
 @pytest.fixture
-def traced_openai(monkeypatch: pytest.MonkeyPatch):
+def traced_openai():
     exporter = InMemorySpanExporter()
     start_recorder = StartAttributesRecorder()
     provider = TracerProvider()
@@ -60,10 +49,8 @@ def traced_openai(monkeypatch: pytest.MonkeyPatch):
 
     original_instance = OtelSingleton._instance
     OtelSingleton._instance = OtelSingleton(provider)
-    statsig = FakeStatsig()
-    monkeypatch.setattr(span_telemetry, "get_statsig_instance_for_logging", lambda: statsig)
 
-    yield wrap_openai(MockOpenAI()), exporter, start_recorder, statsig
+    yield wrap_openai(MockOpenAI()), exporter, start_recorder
 
     OtelSingleton._instance = original_instance
     provider.shutdown()
@@ -75,8 +62,8 @@ def _chat(client) -> None:
     )
 
 
-def test_model_span_and_event_get_context_and_environment(traced_openai):
-    client, exporter, start_recorder, statsig = traced_openai
+def test_model_span_gets_context_and_environment(traced_openai):
+    client, exporter, start_recorder = traced_openai
     user = StatsigUser(user_id="user-123", custom_ids={"org": "acme"})
 
     with statsig_environment("eval"):
@@ -98,35 +85,21 @@ def test_model_span_and_event_get_context_and_environment(traced_openai):
     for key in [STATSIG_ATTR_SPAN_TYPE, *CONTEXT_KEYS]:
         assert started[key] == attrs[key]
 
-    [metadata] = statsig.events
-    for key in [STATSIG_ATTR_SPAN_TYPE, *CONTEXT_KEYS]:
-        assert metadata[key] == attrs[key]
 
-    # Like the Node SDK, the event user keeps its placeholder ID and takes only the activity ID.
-    [event_user] = statsig.users
-    assert event_user.user_id == "statsig-ai-openai-wrapper"
-    assert event_user.custom_ids == {STATSIG_ATTR_ACTIVITY_ID: "activity-1"}
-
-
-def test_model_span_and_event_skip_context_attributes_outside_any_scope(traced_openai):
-    client, exporter, _, statsig = traced_openai
+def test_model_span_skips_context_attributes_outside_any_scope(traced_openai):
+    client, exporter, _ = traced_openai
 
     _chat(client)
 
     [span] = exporter.get_finished_spans()
     attrs = span.attributes or {}
-    [metadata] = statsig.events
     assert attrs[STATSIG_ATTR_SPAN_TYPE] == "gen_ai"
-    assert metadata[STATSIG_ATTR_SPAN_TYPE] == "gen_ai"
     for key in CONTEXT_KEYS:
         assert key not in attrs
-        assert key not in metadata
-    [event_user] = statsig.users
-    assert not event_user.custom_ids
 
 
 def test_model_span_is_the_llm_root_unless_the_context_has_a_root(traced_openai):
-    client, exporter, start_recorder, statsig = traced_openai
+    client, exporter, start_recorder = traced_openai
 
     _chat(client)
     token = otel_context.attach(otel_context.set_value(STATSIG_CTX_KEY_LLM_ROOT, "invoke_workflow"))
@@ -139,7 +112,3 @@ def test_model_span_is_the_llm_root_unless_the_context_has_a_root(traced_openai)
     assert (root.attributes or {})[STATSIG_ATTR_SPAN_LLM_ROOT] == "1"
     assert start_recorder.by_span[root.name][STATSIG_ATTR_SPAN_LLM_ROOT] == "1"
     assert STATSIG_ATTR_SPAN_LLM_ROOT not in (inner.attributes or {})
-
-    root_event, inner_event = statsig.events
-    assert root_event[STATSIG_ATTR_SPAN_LLM_ROOT] == "1"
-    assert STATSIG_ATTR_SPAN_LLM_ROOT not in inner_event

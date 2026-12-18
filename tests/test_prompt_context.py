@@ -66,19 +66,10 @@ def make_version(version_id: str, name: str) -> PromptVersion:
     return PromptVersion(config, False)  # type: ignore[arg-type]
 
 
-class FakeStatsig:
-    def __init__(self) -> None:
-        self.events: List[Dict[str, str]] = []
-
-    def log_event(self, _user, _event_name, _value, metadata) -> None:
-        self.events.append(metadata)
-
-
 class Tracing:
     def __init__(self, processor: StatsigSpanProcessor, exporter: InMemorySpanExporter) -> None:
         self._processor = processor
         self._exporter = exporter
-        self.statsig = FakeStatsig()
 
     def spans(self) -> List[Dict[str, Any]]:
         self._processor.force_flush()
@@ -86,7 +77,7 @@ class Tracing:
 
 
 @pytest.fixture
-def tracing(monkeypatch: pytest.MonkeyPatch):
+def tracing():
     exporter = InMemorySpanExporter()
     processor = StatsigSpanProcessor(exporter)
     provider = TracerProvider()
@@ -95,7 +86,6 @@ def tracing(monkeypatch: pytest.MonkeyPatch):
     original_instance = OtelSingleton._instance
     OtelSingleton._instance = OtelSingleton(provider)
     result = Tracing(processor, exporter)
-    monkeypatch.setattr(span_telemetry, "get_statsig_instance_for_logging", lambda: result.statsig)
 
     yield result
 
@@ -266,10 +256,6 @@ def test_model_spans_are_tagged_inside_with_live_and_not_outside(tracing, prompt
     assert prompt_attrs(inside) == expected
     assert prompt_attrs(outside) == {}
 
-    inside_event, outside_event = tracing.statsig.events
-    assert prompt_attrs(inside_event) == expected
-    assert prompt_attrs(outside_event) == {}
-
 
 def test_with_version_tags_spans_with_the_version_and_its_id(tracing, prompt):
     candidate = make_version("version-b", "VersionB")
@@ -292,12 +278,9 @@ def test_template_variables_are_recorded_when_input_capture_is_on(tracing, promp
         chat(openai_client(capture), version)
 
     [span] = tracing.spans()
-    [event] = tracing.statsig.events
     variables = span[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES]
     assert variables == '{"input":"hello"}'
-    assert event[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == variables
     assert span[f"{STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES}_len"] == len(variables)
-    assert event[f"{STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES}_len"] == str(len(variables))
 
 
 def test_long_template_variables_are_capped_like_other_json_attributes(tracing, prompt):
@@ -305,14 +288,11 @@ def test_long_template_variables_are_capped_like_other_json_attributes(tracing, 
         chat(openai_client(GenAICaptureOptions(capture_input_messages=True)), version, "x" * 50_000)
 
     [span] = tracing.spans()
-    [event] = tracing.statsig.events
     full_len = len('{"input":"' + "x" * 50_000 + '"}')
     variables = span[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES]
     assert variables.endswith("…(truncated)")
     assert len(variables) == span_telemetry.MAX_JSON_CHARS + len("…(truncated)")
     assert span[f"{STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES}_len"] == full_len
-    assert event[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == variables
-    assert event[f"{STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES}_len"] == str(full_len)
 
 
 @pytest.mark.parametrize(
@@ -324,10 +304,8 @@ def test_template_variables_are_not_recorded_without_input_capture(tracing, prom
         chat(openai_client(capture), version)
 
     [span] = tracing.spans()
-    [event] = tracing.statsig.events
     assert span[STATSIG_ATTR_LLM_PROMPT_VERSION_ID] == "version-a"
     assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in span
-    assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in event
 
 
 def test_rendering_another_version_inside_a_scope_does_not_mislabel_spans(tracing, prompt):

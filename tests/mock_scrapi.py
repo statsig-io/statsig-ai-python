@@ -11,6 +11,8 @@ class MockScrapi:
         self.requests = []
         self.logged_events = []
         self.eval_payloads = []
+        # The raw bytes of each send_results request body.
+        self.eval_bodies = []
         self.lock = threading.Lock()
 
     def reset(self):
@@ -18,6 +20,7 @@ class MockScrapi:
             self.requests.clear()
             self.logged_events = []
             self.eval_payloads = []
+            self.eval_bodies = []
 
     def stub(self, endpoint, response="", status=200, method="GET", query_string=None):
         def handler(req: Request):
@@ -32,6 +35,7 @@ class MockScrapi:
                     data = req.get_data()
                     req_json = json.loads(data)
                     self.eval_payloads.append(req_json)
+                    self.eval_bodies.append(data)
 
             return Response(response, status=status)
 
@@ -72,3 +76,7 @@ class MockScrapi:
     def get_eval_payloads(self):
         with self.lock:
             return list(self.eval_payloads)
+
+    def get_eval_bodies(self):
+        with self.lock:
+            return list(self.eval_bodies)

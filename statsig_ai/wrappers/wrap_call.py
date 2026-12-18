@@ -111,7 +111,7 @@ class _WrappedCall:
         self.span: Span = tracer.start_span(op_name, context=ctx, attributes=start_attrs)
         self.ctx = trace.set_span_in_context(self.span, ctx)
         self._telemetry = SpanTelemetry(
-            self.span, op_name, capture_exception_details=options.capture_exception_details
+            self.span, capture_exception_details=options.capture_exception_details
         )
         self._telemetry.set_attributes(attrs)
 
@@ -148,9 +148,7 @@ class _WrappedCall:
         else:
             self._telemetry.fail(error)
         self._telemetry.set_attributes(self._get_prompt_attrs(self.ctx))
-        # As in the Node SDK, the event user reads the activity ID from the span's own
-        # context, which holds the user and activity_id passed to wrap().
-        self._telemetry.end(self.ctx)
+        self._telemetry.end()
 
     async def end_after(self, awaitable: Awaitable[R]) -> R:
         try:
@@ -253,8 +251,8 @@ def wrap(
 ) -> Any:
     """
     Records each call of `fn` as an `invoke_workflow` (type="workflow") or
-    `execute_tool` (type="tool") span, and logs a `statsig::gen_ai` event for it.
-    Wrapped model calls and other wrap() spans made inside it are its children.
+    `execute_tool` (type="tool") span. Wrapped model calls and other wrap() spans
+    made inside it are its children.
 
     Use it as `wrap(fn, type=..., name=...)` or as a decorator,
     `@wrap(type="tool", name="search")`. `async def` functions get an async wrapper
@@ -274,9 +272,8 @@ def wrap(
     When `fn` raises, the span is marked ERROR and gets an `exception` event with
     `exception.type`. Exception messages can hold end-user input or identifiers, so
     the message and stack trace are recorded only with
-    `capture_exception_details=True`: as the status description, in the `exception`
-    event, and as `exception.message` and `span.status_message` on the
-    `statsig::gen_ai` event.
+    `capture_exception_details=True`, as the status description and in the
+    `exception` event.
     """
     if type not in _OP_NAME_BY_TYPE:
         raise ValueError(f"[Statsig] wrap() type must be 'workflow' or 'tool', got {type!r}")

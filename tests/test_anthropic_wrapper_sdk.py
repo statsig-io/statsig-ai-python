@@ -17,7 +17,6 @@ from opentelemetry.trace import StatusCode
 
 from statsig_ai import GenAICaptureOptions, WrapOpenAIOptions, wrap_anthropic
 from statsig_ai.otel.singleton import OtelSingleton
-from statsig_ai.wrappers import span_telemetry
 
 anthropic = pytest.importorskip("anthropic")
 try:
@@ -133,13 +132,12 @@ def async_client() -> Any:
 
 
 @pytest.fixture
-def exporter(monkeypatch: pytest.MonkeyPatch):
+def exporter():
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     original_instance = OtelSingleton._instance
     OtelSingleton._instance = OtelSingleton(provider)
-    monkeypatch.setattr(span_telemetry, "get_statsig_instance_for_logging", lambda: None)
 
     yield exporter
 

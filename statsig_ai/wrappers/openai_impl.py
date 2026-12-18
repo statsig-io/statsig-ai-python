@@ -79,9 +79,8 @@ class BaseWrapper:
         span_name = f"{otel_name} {model if model is not None else 'unknown'}"
 
         # Like the Node SDK's startGenAISpan, the span starts with the active prompt version,
-        # statsig_context and statsig_environment attributes, and the statsig::gen_ai event
-        # gets them too. Template variables usually hold user input, so they follow the same
-        # capture option as the input messages.
+        # statsig_context and statsig_environment attributes. Template variables usually hold
+        # user input, so they follow the same capture option as the input messages.
         statsig_attrs: Dict[str, Any] = {STATSIG_ATTR_SPAN_TYPE: StatsigSpanType.GEN_AI}
 
         # Like the Node SDK, a model call is the LLM root unless a workflow span has set the
@@ -119,8 +118,6 @@ class BaseWrapper:
         )
         telemetry = SpanTelemetry(
             span,
-            span_name,
-            provider_name="openai",
             max_json_chars=self._wrap_options.max_json_chars,
             capture_exception_details=(
                 self._options.capture_all or self._options.capture_exception_details

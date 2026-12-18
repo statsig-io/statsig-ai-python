@@ -209,6 +209,36 @@ def _serialize_record(record: EvalResultRecordWithMetadata[Input, Output]) -> Di
     }
     if record.expected is not None:
         serialized["expected"] = _stringify_payload_value(record.expected)
+    serialized.update(_serialize_record_ids_and_measurements(record))
+    return serialized
+
+
+def _serialize_scores_only_record(
+    record: EvalResultRecordWithMetadata[Input, Output],
+) -> Dict[str, Any]:
+    """
+    A record without its text, for `send_content=False`. The API requires input and
+    output, so they're empty strings. Fields are copied one by one, so expected values,
+    scorer metadata and anything else a record carries aren't sent.
+    """
+    serialized: Dict[str, Any] = {
+        "input": "",
+        "output": "",
+        "scores": {name: {"score": score.score} for name, score in record.scores.items()},
+        "error": bool(record.error),
+    }
+    serialized.update(_serialize_record_ids_and_measurements(record))
+    return serialized
+
+
+def _serialize_record_ids_and_measurements(
+    record: EvalResultRecordWithMetadata[Input, Output],
+) -> Dict[str, Any]:
+    """
+    The category, IDs, latency and tokens of a record, each only when it's set. Also sent
+    with `send_content=False`, so nothing the task read or wrote belongs here.
+    """
+    serialized: Dict[str, Any] = {}
     if record.category is not None:
         serialized["category"] = SerializableDataClass._serialize_value(record.category)
     if record.row_id is not None:
@@ -234,8 +264,13 @@ def _send_eval_results(
     summary_scores: Optional[Dict[str, float]],
     parameters: Optional[EvalParameters],
     dataset: Optional[str],
+    send_content: bool = True,
 ) -> None:
-    """Send eval results to Statsig API (synchronous, using requests)."""
+    """Send eval results to Statsig API (synchronous, using requests).
+
+    With `send_content=False`, each result is sent without its input, output, expected
+    value and scorer metadata.
+    """
 
     url = f"https://api.statsig.com/console/v1/evals/send_results/{urllib.parse.quote(name)}"
     headers = {
@@ -244,7 +279,8 @@ def _send_eval_results(
     }
 
     try:
-        payload: Dict[str, Any] = {"results": [_serialize_record(record) for record in records]}
+        serialize = _serialize_record if send_content else _serialize_scores_only_record
+        payload: Dict[str, Any] = {"results": [serialize(record) for record in records]}
         if eval_run_name:
             payload["name"] = eval_run_name
         if dataset is not None:
@@ -576,6 +612,7 @@ async def _run_eval_helper(
     eval_run_name: Optional[str],
     summary_score_fn: Optional[SummaryScorerFn[Input, Output]],
     dataset: Optional[str],
+    send_content: bool,
 ) -> EvalResult[Input, Output]:
     """
     Core eval logic that runs asynchronously.
@@ -655,7 +692,14 @@ async def _run_eval_helper(
             logging.warning("[Statsig] Failed to flush eval spans: %s", err)
 
     _send_eval_results(
-        name, results, api_key, eval_run_name, summary_scores, resolved_parameters, dataset
+        name,
+        results,
+        api_key,
+        eval_run_name,
+        summary_scores,
+        resolved_parameters,
+        dataset,
+        send_content,
     )
 
     return EvalResult(
@@ -675,6 +719,7 @@ def Eval(
     eval_run_name: Optional[str] = None,
     dataset: Optional[str] = None,
     summary_score_fn: Optional[SummaryScorerFn[Input, Output]] = None,
+    send_content: bool = True,
 ) -> EvalResult[Input, Output]:
     """
     Run evaluation synchronously with support for async tasks, scorers, and data.
@@ -694,6 +739,12 @@ def Eval(
             compares runs on the same dataset row by row, so every record needs the `row_id`
             of its dataset row. Set for you when `data` is `statsig_dataset()`.
         summary_score_fn: Optional function that takes a list of results and returns a dictionary of summary scores
+        send_content: Whether each record's input, output and expected value, and the scorers'
+            metadata, are sent to Statsig with the scores. Defaults to True. With False, input
+            and output are sent as empty strings, and expected values and scorer metadata are
+            left out. Scores, categories, row IDs, trace and span IDs, latency, token counts,
+            the error flag, the run name, parameters and summary scores are still sent. The
+            returned results keep everything.
 
     Returns:
         EvalResult containing results, metadata, and optional summary_scores
@@ -729,6 +780,7 @@ def Eval(
                         eval_run_name,
                         summary_score_fn,
                         dataset,
+                        send_content,
                     )
                 )
             finally:
@@ -745,7 +797,15 @@ def Eval(
     else:
         return asyncio.run(
             _run_eval_helper(
-                name, data, task, scorer, parameters, eval_run_name, summary_score_fn, dataset
+                name,
+                data,
+                task,
+                scorer,
+                parameters,
+                eval_run_name,
+                summary_score_fn,
+                dataset,
+                send_content,
             )
         )
 
@@ -760,6 +820,7 @@ async def EvalAsync(
     eval_run_name: Optional[str] = None,
     dataset: Optional[str] = None,
     summary_score_fn: Optional[SummaryScorerFn[Input, Output]] = None,
+    send_content: bool = True,
 ) -> EvalResult[Input, Output]:
     """
     Run evaluation asynchronously with support for async tasks, scorers, and data.
@@ -779,6 +840,12 @@ async def EvalAsync(
             compares runs on the same dataset row by row, so every record needs the `row_id`
             of its dataset row. Set for you when `data` is `statsig_dataset()`.
         summary_score_fn: Optional function that takes a list of results and returns a dictionary of summary scores
+        send_content: Whether each record's input, output and expected value, and the scorers'
+            metadata, are sent to Statsig with the scores. Defaults to True. With False, input
+            and output are sent as empty strings, and expected values and scorer metadata are
+            left out. Scores, categories, row IDs, trace and span IDs, latency, token counts,
+            the error flag, the run name, parameters and summary scores are still sent. The
+            returned results keep everything.
 
     Returns:
         EvalResult containing results, metadata, and optional summary_scores
@@ -788,5 +855,13 @@ async def EvalAsync(
         an async context for better performance and to avoid event loop conflicts.
     """
     return await _run_eval_helper(
-        name, data, task, scorer, parameters, eval_run_name, summary_score_fn, dataset
+        name,
+        data,
+        task,
+        scorer,
+        parameters,
+        eval_run_name,
+        summary_score_fn,
+        dataset,
+        send_content,
     )

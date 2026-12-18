@@ -113,6 +113,12 @@ class StatsigAIInstance:
         grader_name: str,
         eval_data: AIEvalGradeData,
     ) -> None:
+        """
+        Logs a grade for a prompt version as a `statsig::eval_result` event through the
+        Statsig SDK. It isn't a span, so an OpenTelemetry collector doesn't see it.
+        `eval_data["reasoning"]` and every `eval_data["metadata"]` entry are sent exactly
+        as given: leave out text you don't want stored in Statsig.
+        """
         if score is None or score < 0 or score > 1:
             print(
                 f"[Statsig] AI eval result score is out of bounds: {score} is not between 0 and 1, skipping log event"

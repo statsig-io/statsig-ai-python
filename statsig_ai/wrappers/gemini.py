@@ -38,9 +38,8 @@ def wrap_gemini(client: Any, options: Optional[WrapOpenAIOptions] = None) -> Any
     """Wraps a google-genai `Client` (`genai.Client(...)`).
 
     Each `client.models.generate_content` and `client.models.generate_content_stream` call, and
-    their async versions on `client.aio.models`, is recorded as a span and a `statsig::gen_ai`
-    event. A streamed call's span ends once the stream has been consumed. Other attributes of
-    the client are passed through.
+    their async versions on `client.aio.models`, is recorded as a span. A streamed call's span
+    ends once the stream has been consumed. Other attributes of the client are passed through.
 
     Returns the client unchanged, with a warning, if it doesn't have `models.generate_content`.
     """
@@ -102,7 +101,6 @@ class GeminiModelsWrapper:
         telemetry = start_gen_ai_span(
             _get_tracer(),
             f"{OPERATION_NAME} {model if model is not None else 'unknown'}",
-            PROVIDER_NAME,
             extract_gemini_request_attributes(source_name, kwargs, capture),
             self._wrap_options,
         )

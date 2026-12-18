@@ -4,7 +4,7 @@ import logging
 import os
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import pytest
 from opentelemetry.context import Context
@@ -17,6 +17,7 @@ from statsig_ai import (
     GenAICaptureOptions,
     Prompt,
     PromptVersion,
+    StatsigAI,
     StatsigContext,
     StatsigUser,
     WrapOpenAIOptions,
@@ -37,7 +38,7 @@ from statsig_ai.otel.conventions import (
     STATSIG_ATTR_USER_ID,
 )
 from statsig_ai.otel.singleton import OtelSingleton
-from statsig_ai.wrappers import span_telemetry
+from statsig_ai.statsig_ai_base import StatsigAttachConfig
 from statsig_ai.wrappers.anthropic_messages import (
     aggregate_anthropic_stream_events,
     to_anthropic_finish_reason,
@@ -157,19 +158,20 @@ class StartAttributesRecorder(SpanProcessor):
         self.spans.append(dict(span.attributes or {}))
 
 
-class FakeStatsig:
-    def __init__(self) -> None:
-        self.events: List[Tuple[str, str, Dict[str, str]]] = []
+class LogEventSpy:
+    """The Statsig instance of a shared StatsigAI. Records every log_event call."""
 
-    def log_event(self, _user, event_name, value, metadata) -> None:
-        self.events.append((event_name, value, metadata))
+    def __init__(self) -> None:
+        self.calls: List[Any] = []
+
+    def log_event(self, *args: Any, **kwargs: Any) -> None:
+        self.calls.append((args, kwargs))
 
 
 class Tracing:
     def __init__(self, exporter: InMemorySpanExporter, started: StartAttributesRecorder) -> None:
         self.exporter = exporter
         self.started = started
-        self.statsig = FakeStatsig()
 
     def spans(self) -> List[ReadableSpan]:
         return list(self.exporter.get_finished_spans())
@@ -184,17 +186,12 @@ class Tracing:
     def json(self, key: str) -> Any:
         return json.loads(self.attrs()[key])
 
-    def event(self) -> Dict[str, str]:
-        [(_, _, metadata)] = self.statsig.events
-        return metadata
-
     def clear(self) -> None:
         self.exporter.clear()
-        self.statsig.events.clear()
 
 
 @pytest.fixture
-def tracing(monkeypatch: pytest.MonkeyPatch):
+def tracing():
     exporter = InMemorySpanExporter()
     started = StartAttributesRecorder()
     provider = TracerProvider()
@@ -204,12 +201,22 @@ def tracing(monkeypatch: pytest.MonkeyPatch):
     original_instance = OtelSingleton._instance
     OtelSingleton._instance = OtelSingleton(provider)
     result = Tracing(exporter, started)
-    monkeypatch.setattr(span_telemetry, "get_statsig_instance_for_logging", lambda: result.statsig)
 
     yield result
 
     OtelSingleton._instance = original_instance
     provider.shutdown()
+
+
+@pytest.fixture
+def shared_statsig():
+    """A shared StatsigAI attached to a LogEventSpy."""
+    original = StatsigAI._statsig_ai_shared_instance
+    spy = LogEventSpy()
+    StatsigAI.remove_shared()
+    StatsigAI.new_shared(StatsigAttachConfig(statsig=spy))  # type: ignore[arg-type]
+    yield spy
+    StatsigAI._statsig_ai_shared_instance = original
 
 
 def sync_client(capture: Optional[GenAICaptureOptions] = CAPTURE_ALL):
@@ -262,21 +269,21 @@ def test_create_records_the_request_response_and_usage(tracing):
     assert tracing.json(TOOLS) == TOOL_DEFINITIONS
 
 
-def test_logs_a_statsig_gen_ai_event_with_the_span_attributes(tracing):
+def test_logs_no_statsig_event_for_the_call(tracing, shared_statsig):
     _, client = sync_client()
 
     client.messages.create(**make_request())
+    list(client.messages.create(**make_request(stream=True)))
+    with client.messages.stream(**make_request()) as stream:
+        stream.get_final_message()
 
-    span = tracing.span()
-    [(event_name, value, metadata)] = tracing.statsig.events
-    assert event_name == "statsig::gen_ai"
-    assert value == "chat claude-test"
-    assert metadata["gen_ai.provider.name"] == "anthropic"
-    assert metadata["span.trace_id"] == format(span.context.trace_id, "032x")
-    assert metadata["span.span_id"] == format(span.context.span_id, "016x")
-    assert metadata["span.status_code"] == "OK"
-    for key, attr in (span.attributes or {}).items():
-        assert metadata[key] == str(attr), key
+    # The span attributes reach Statsig only through the span exporter.
+    spans = tracing.spans()
+    assert [span.name for span in spans] == ["chat claude-test"] * 3
+    for span in spans:
+        assert (span.attributes or {})["gen_ai.provider.name"] == "anthropic"
+        assert INPUT in (span.attributes or {})
+    assert shared_statsig.calls == []
 
 
 def test_system_instructions_accept_text_blocks_and_are_left_out_without_system(tracing):
@@ -317,7 +324,6 @@ def test_messages_are_only_recorded_when_captured(tracing, capture, recorded):
 
     attrs = tracing.attrs()
     assert [key for key in CAPTURED if key in attrs] == recorded
-    assert [key for key in CAPTURED if key in tracing.event()] == recorded
     assert attrs["gen_ai.usage.input_tokens"] == 16
 
 
@@ -359,7 +365,7 @@ def test_async_create_records_the_call(tracing):
     ],
 )
 def test_errors_record_exception_details_only_on_opt_in(
-    tracing, is_async, capture, records_details
+    tracing, shared_statsig, is_async, capture, records_details
 ):
     mock, client = async_client(capture) if is_async else sync_client(capture)
     error = RuntimeError("overloaded")
@@ -372,9 +378,11 @@ def test_errors_record_exception_details_only_on_opt_in(
             client.messages.create(**make_request())
 
     if records_details:
-        assert_exception_details(tracing.span(), tracing.event(), error)
+        assert_exception_details(tracing.span(), error)
     else:
-        assert_only_the_exception_type(tracing.span(), tracing.event(), error)
+        assert_only_the_exception_type(tracing.span(), error)
+    # The failure reaches Statsig only through the span exporter.
+    assert shared_statsig.calls == []
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -391,10 +399,9 @@ def test_errors_are_recorded_on_the_span_and_raised(tracing, is_async):
     span = tracing.span()
     assert span.status.status_code == StatusCode.ERROR
     assert span.status.description == "overloaded"
-    assert tracing.event()["exception.type"] == "RuntimeError"
     [exception] = span.events
     assert exception.name == "exception"
-    assert tracing.event()["span.status_code"] == "ERROR"
+    assert (exception.attributes or {})["exception.type"] == "RuntimeError"
     # The request is still recorded.
     assert tracing.json(INPUT) == EXPECTED_INPUT
 
@@ -424,7 +431,6 @@ def test_create_stream_records_the_same_as_a_call_that_is_not_streamed(tracing):
     assert attrs["statsig.gen_ai.server.time_to_first_token_ms"] >= 0
     assert response_attrs(attrs) == not_streamed
     assert tracing.json(OUTPUT) == EXPECTED_OUTPUT
-    assert tracing.event()["gen_ai.request.stream"] == "true"
 
 
 def test_async_create_stream_records_the_message(tracing):
@@ -489,7 +495,8 @@ def test_create_stream_errors_are_recorded_and_raised(tracing, is_async):
     span = tracing.span()
     assert span.status.status_code == StatusCode.ERROR
     assert span.status.description == "stream interrupted"
-    assert tracing.event()["exception.type"] == "ConnectionError"
+    [exception] = span.events
+    assert (exception.attributes or {})["exception.type"] == "ConnectionError"
 
 
 # ---------- messages.stream ----------
@@ -594,9 +601,6 @@ def test_model_span_is_the_llm_root_outside_a_workflow_and_a_child_inside_one(tr
     assert tracing.started.spans[0][STATSIG_ATTR_SPAN_LLM_ROOT] == "1"
     assert inner.parent.span_id == workflow.context.span_id
     assert STATSIG_ATTR_SPAN_LLM_ROOT not in inner.attributes
-    root_event, inner_event, _ = [metadata for _, _, metadata in tracing.statsig.events]
-    assert root_event[STATSIG_ATTR_SPAN_LLM_ROOT] == "1"
-    assert STATSIG_ATTR_SPAN_LLM_ROOT not in inner_event
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -614,7 +618,7 @@ def test_spans_started_during_the_call_are_children_of_the_model_span(tracing, i
     assert http.parent.span_id == model.context.span_id
 
 
-def test_model_span_and_event_get_the_statsig_context_and_environment(tracing):
+def test_model_span_gets_the_statsig_context_and_environment(tracing):
     _, client = sync_client()
     user = StatsigUser(user_id="user-123", custom_ids={"org": "acme"})
 
@@ -633,7 +637,6 @@ def test_model_span_and_event_get_the_statsig_context_and_environment(tracing):
     [started] = tracing.started.spans
     for key in [STATSIG_ATTR_SPAN_TYPE, STATSIG_ATTR_USER_ID, STATSIG_ATTR_ENVIRONMENT]:
         assert started[key] == attrs[key]
-        assert tracing.event()[key] == attrs[key]
 
 
 class FakeDynamicConfig:
@@ -682,7 +685,7 @@ def test_calls_inside_a_prompt_scope_are_tagged_with_the_version(
 # ---------- custom_attributes and max_json_chars ----------
 
 
-def test_custom_attributes_are_set_on_every_span_and_event(tracing):
+def test_custom_attributes_are_set_on_every_span(tracing):
     client = wrap_anthropic(
         MockAnthropic(RESPONSE, stream_events_for(RESPONSE)),
         WrapOpenAIOptions(
@@ -697,16 +700,13 @@ def test_custom_attributes_are_set_on_every_span_and_event(tracing):
 
     spans = tracing.spans()
     assert len(spans) == 3
-    events = [metadata for _, _, metadata in tracing.statsig.events]
-    for span, started, event in zip(spans, tracing.started.spans, events):
+    for span, started in zip(spans, tracing.started.spans):
         attrs = dict(span.attributes or {})
         assert attrs["app.team"] == "growth"
         assert attrs["app.retries"] == 2
         # The wrapper's own attributes win, as in the Node SDK.
         assert attrs["gen_ai.provider.name"] == "anthropic"
         assert started["app.team"] == "growth"
-        assert event["app.team"] == "growth"
-        assert event["app.retries"] == "2"
 
 
 def test_max_json_chars_caps_json_attributes(tracing):
@@ -726,7 +726,6 @@ def test_max_json_chars_caps_json_attributes(tracing):
     attrs = tracing.attrs()
     assert attrs[INPUT] == full[:50] + "…(truncated)"
     assert attrs[f"{INPUT}_len"] == len(full)
-    assert tracing.event()[INPUT] == attrs[INPUT]
 
 
 # ---------- Wrapping ----------
