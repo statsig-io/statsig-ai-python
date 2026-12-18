@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from opentelemetry import context as otel_context
 from opentelemetry.context import Context
@@ -13,6 +13,7 @@ from .conventions import (
     STATSIG_CTX_KEY_ACTIVE_PROMPT_TEMPLATE,
     STATSIG_CTX_KEY_ACTIVE_PROMPT_VERSION,
     STATSIG_CTX_KEY_ACTIVE_PROMPT_VERSION_ID,
+    STATSIG_CTX_KEY_WORKFLOW_INPUT_CAPTURE,
 )
 
 
@@ -78,6 +79,40 @@ def get_prompt_span_attrs_from_context(
         attrs[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] = dict(template.variables)
 
     return attrs
+
+
+@dataclass
+class WorkflowInputCapture:
+    """
+    A workflow span that leaves capture_template_variables unset records the template
+    variables only if a model call inside it was traced with input capture on. The workflow
+    puts this object in its context, and each model call that captures its input marks it,
+    and the ones of any workflows around it.
+    """
+
+    parent: Optional["WorkflowInputCapture"] = None
+    captured: bool = False
+
+
+def set_workflow_input_capture_to_context(
+    ctx: Optional[Context],
+) -> Tuple[Context, WorkflowInputCapture]:
+    capture = WorkflowInputCapture(parent=_get_workflow_input_capture(ctx))
+    return otel_context.set_value(STATSIG_CTX_KEY_WORKFLOW_INPUT_CAPTURE, capture, ctx), capture
+
+
+def record_input_capture(ctx: Optional[Context]) -> None:
+    capture = _get_workflow_input_capture(ctx)
+    while capture is not None:
+        capture.captured = True
+        capture = capture.parent
+
+
+def _get_workflow_input_capture(ctx: Optional[Context]) -> Optional[WorkflowInputCapture]:
+    capture = otel_context.get_value(STATSIG_CTX_KEY_WORKFLOW_INPUT_CAPTURE, ctx)
+    if not isinstance(capture, WorkflowInputCapture):
+        return None
+    return capture
 
 
 def _get_active_prompt_template(ctx: Optional[Context]) -> Optional[ActivePromptTemplate]:

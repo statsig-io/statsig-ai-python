@@ -32,7 +32,11 @@ from ..otel.conventions import (
     StatsigSpanType,
 )
 from ..otel.environment_context import get_environment_span_attrs_from_context
-from ..otel.prompt_context import get_prompt_span_attrs_from_context
+from ..otel.prompt_context import (
+    WorkflowInputCapture,
+    get_prompt_span_attrs_from_context,
+    set_workflow_input_capture_to_context,
+)
 from ..otel.singleton import OtelSingleton
 from ..otel.statsig_context import (
     StatsigContext,
@@ -66,6 +70,7 @@ class _WrapOptions:
     user: Optional[StatsigUser] = None
     activity_id: Optional[str] = None
     tool_type: Optional[str] = None
+    capture_template_variables: Optional[bool] = None
 
 
 class _WrappedCall:
@@ -80,10 +85,11 @@ class _WrappedCall:
             )
         # The workflow span stands for the whole turn, so the LLM calls it makes
         # aren't marked `statsig.span.llm_root`.
+        self._input_capture: Optional[WorkflowInputCapture] = None
         if options.type == "workflow":
             ctx = otel_context.set_value(STATSIG_CTX_KEY_LLM_ROOT, op_name, ctx)
-
-        self._include_template_variables = options.type == "workflow"
+            ctx, self._input_capture = set_workflow_input_capture_to_context(ctx)
+        self._capture_template_variables = options.capture_template_variables
 
         attrs: Dict[str, Any] = dict(options.attributes or {})
         attrs[STATSIG_ATTR_SPAN_TYPE] = StatsigSpanType.GEN_AI
@@ -106,11 +112,21 @@ class _WrappedCall:
         self._telemetry = SpanTelemetry(self.span, op_name)
         self._telemetry.set_attributes(attrs)
 
+    def _include_template_variables(self) -> bool:
+        # Template variables usually hold user input. Unless capture_template_variables is
+        # set, a workflow span records them only if a model call inside it captured its
+        # input, as model call spans do. Tool spans never record them.
+        if self._input_capture is None:
+            return False
+        if self._capture_template_variables is not None:
+            return self._capture_template_variables
+        return self._input_capture.captured
+
     def _get_prompt_attrs(self, ctx: Context) -> Dict[str, Any]:
         # A workflow usually renders its prompt after the span starts, so end() reads
         # the template variables again.
         return get_prompt_span_attrs_from_context(
-            ctx, include_template_variables=self._include_template_variables
+            ctx, include_template_variables=self._include_template_variables()
         )
 
     @contextmanager
@@ -200,6 +216,7 @@ def wrap(
     user: Optional[StatsigUser] = None,
     activity_id: Optional[str] = None,
     tool_type: Optional[str] = None,
+    capture_template_variables: Optional[bool] = None,
 ) -> Callable[P, R]: ...
 
 
@@ -213,6 +230,7 @@ def wrap(
     user: Optional[StatsigUser] = None,
     activity_id: Optional[str] = None,
     tool_type: Optional[str] = None,
+    capture_template_variables: Optional[bool] = None,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]: ...
 
 
@@ -225,6 +243,7 @@ def wrap(
     user: Optional[StatsigUser] = None,
     activity_id: Optional[str] = None,
     tool_type: Optional[str] = None,
+    capture_template_variables: Optional[bool] = None,
 ) -> Any:
     """
     Records each call of `fn` as an `invoke_workflow` (type="workflow") or
@@ -238,6 +257,13 @@ def wrap(
     `user` and `activity_id` set the Statsig context for the call, as
     `statsig_context` does. `tool_type` is recorded as `gen_ai.tool.type`.
     Model calls inside a workflow aren't marked `statsig.span.llm_root`.
+
+    A workflow span can record the variables of a prompt rendered inside it with
+    `PromptVersion.get_prompt_messages()` as `statsig.llm.prompt_template_variables`.
+    They usually hold end-user input, so when `capture_template_variables` is None
+    they follow input capture: the span records them only if a wrapped model call
+    inside it has `capture_all` or `capture_input_messages` on. True or False
+    overrides that. Tool spans never record them.
     """
     if type not in _OP_NAME_BY_TYPE:
         raise ValueError(f"[Statsig] wrap() type must be 'workflow' or 'tool', got {type!r}")
@@ -248,6 +274,7 @@ def wrap(
         user=user,
         activity_id=activity_id,
         tool_type=tool_type,
+        capture_template_variables=capture_template_variables,
     )
     if fn is None:
         return lambda f: _wrap_function(f, options)
@@ -261,12 +288,18 @@ def start_workflow(
     user: Optional[StatsigUser] = None,
     attributes: Optional[Mapping[str, Any]] = None,
     activity_id: Optional[str] = None,
+    capture_template_variables: Optional[bool] = None,
 ) -> Iterator[Span]:
     """
     Runs the block in an `invoke_workflow` span marked `statsig.span.llm_root=1`, the
     root of an LLM turn. Model calls inside it are its children and aren't marked as
     the root. Works with `with` in sync code and inside `async def`. An exception
     raised in the block is recorded on the span and propagates.
+
+    The span records the variables of a prompt rendered inside it as
+    `statsig.llm.prompt_template_variables` when `capture_template_variables` is True,
+    or, when it's None, if a wrapped model call inside it has input capture on. See
+    `wrap()`.
     """
     call = _WrappedCall(
         _WrapOptions(
@@ -278,6 +311,7 @@ def start_workflow(
             },
             user=user,
             activity_id=activity_id,
+            capture_template_variables=capture_template_variables,
         )
     )
     try:

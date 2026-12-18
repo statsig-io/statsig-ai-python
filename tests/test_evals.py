@@ -17,6 +17,8 @@ from statsig_ai import (
     EvalScorerArgs,
     EvalDataRecord,
     EvalHook,
+    Prompt,
+    PromptVersion,
     StatsigDatasetRow,
     StatsigSpanProcessor,
     StatsigUser,
@@ -35,6 +37,7 @@ from statsig_ai.otel.conventions import (
     STATSIG_ATTR_EVAL_RUN_NAME,
     STATSIG_ATTR_EVAL_SCORER_NAME,
     STATSIG_ATTR_GEN_AI_SPAN_TYPE,
+    STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES,
     STATSIG_ATTR_SPAN_LLM_ROOT,
     STATSIG_ATTR_SPAN_TYPE,
     STATSIG_ATTR_USER_ID,
@@ -2287,6 +2290,49 @@ def test_eval_runs_each_scorer_in_a_child_span(eval_setup, run_eval, tracing):
 
     [tool_span] = [s for s in tracing.spans() if s.name == "execute_tool"]
     assert _parent_id(tool_span) == _span_id(scorer_spans["exact"])
+
+
+class _FakePromptConfig:
+    def __init__(self, name, values):
+        self.name = name
+        self._values = values
+
+    def get_string(self, key, fallback):
+        return self._values.get(key, fallback)
+
+    def get_array(self, key, fallback):
+        return self._values.get(key, fallback)
+
+
+def test_eval_keeps_the_template_variables_on_record_and_scorer_spans(
+    eval_setup, run_eval, tracing
+):
+    config = _FakePromptConfig(
+        "prompt_config:version-3",
+        {"name": "v3", "prompts": [{"role": "user", "content": "Answer: {{input}}"}]},
+    )
+    version = PromptVersion(config, True)  # type: ignore[arg-type]
+    prompt = Prompt("support_agent", version, [], StatsigUser(user_id="user-1"))
+
+    def task(input):
+        version.get_prompt_messages({"input": input})
+        return input
+
+    with prompt.with_live():
+        result = run_eval(
+            "template variables",
+            data=[{"input": "Hi"}],
+            task=task,
+            scorer={"exact": lambda args: args.output == "Hi"},
+        )
+
+    [record] = result.results
+    record_attrs = dict(tracing.span(record.span_id).attributes or {})
+    assert record_attrs[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == '{"input":"Hi"}'
+    [scorer_span] = tracing.children(record.span_id)
+    scorer_attrs = dict(scorer_span.attributes or {})
+    assert scorer_attrs[STATSIG_ATTR_EVAL_SCORER_NAME] == "exact"
+    assert scorer_attrs[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == '{"input":"Hi"}'
 
 
 def test_eval_marks_the_record_span_as_failed_when_the_task_raises(

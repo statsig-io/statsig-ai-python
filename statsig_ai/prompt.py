@@ -46,9 +46,10 @@ class Prompt:
     @contextmanager
     def with_version(self, version: PromptVersion) -> Generator[PromptVersion, None, None]:
         """
-        Runs the block with the given version active, so wrapped model calls inside it
-        are tagged with the prompt name, the version and the template variables passed
-        to `version.get_prompt_messages()`. Spans are also tagged with the prompt's user.
+        Runs the block with the given version active, so wrapped model calls and
+        workflow spans inside it are tagged with the prompt name and the version. The
+        template variables passed to `version.get_prompt_messages()` are added only where
+        capture allows. Spans are also tagged with the prompt's user.
         """
         ctx = set_prompt_version_to_context(
             otel_context.get_current(),

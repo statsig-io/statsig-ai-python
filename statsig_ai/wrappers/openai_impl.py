@@ -34,7 +34,10 @@ from statsig_ai.otel.conventions import (
     StatsigSpanType,
 )
 from statsig_ai.otel.environment_context import get_environment_span_attrs_from_context
-from statsig_ai.otel.prompt_context import get_prompt_span_attrs_from_context
+from statsig_ai.otel.prompt_context import (
+    get_prompt_span_attrs_from_context,
+    record_input_capture,
+)
 from statsig_ai.otel.statsig_context import get_statsig_span_attrs_from_context
 
 from .genai_attribute_helper import extract_base_attributes, extract_response_attributes
@@ -89,13 +92,12 @@ class BaseWrapper:
             ctx = otel_context.set_value(STATSIG_CTX_KEY_LLM_ROOT, span_name, ctx)
             statsig_attrs[STATSIG_ATTR_SPAN_LLM_ROOT] = STATSIG_SPAN_LLM_ROOT_VALUE
 
+        capture_input = self._options.capture_all or self._options.capture_input_messages
+        if capture_input:
+            # Lets the workflow spans around this call record the variables too.
+            record_input_capture(ctx)
         statsig_attrs.update(
-            get_prompt_span_attrs_from_context(
-                ctx,
-                include_template_variables=(
-                    self._options.capture_all or self._options.capture_input_messages
-                ),
-            )
+            get_prompt_span_attrs_from_context(ctx, include_template_variables=capture_input)
         )
         statsig_attrs.update(get_statsig_span_attrs_from_context(ctx) or {})
         statsig_attrs.update(get_environment_span_attrs_from_context(ctx) or {})

@@ -9,6 +9,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 from statsig_ai import (
+    GenAICaptureOptions,
     Prompt,
     PromptVersion,
     StatsigSpanProcessor,
@@ -16,7 +17,9 @@ from statsig_ai import (
     start_workflow,
     statsig_environment,
     statsig_user_context,
+    WrapOpenAIOptions,
     wrap,
+    wrap_anthropic,
     wrap_openai,
 )
 from statsig_ai.otel.conventions import (
@@ -37,6 +40,7 @@ from statsig_ai.otel.conventions import (
 from statsig_ai.otel.singleton import OtelSingleton
 from statsig_ai.wrappers import span_telemetry
 
+from mock_anthropic import MockAnthropic, stream_events_for
 from mock_openai import DefaultMockResponses, MockOpenAI
 
 
@@ -252,9 +256,9 @@ def test_tags_workflow_spans_with_the_active_version_and_the_variables_rendered_
     prompt = Prompt("support_agent", version, [], StatsigUser(user_id="user-1"))
 
     with prompt.with_live():
-        with start_workflow("agent-turn"):
+        with start_workflow("agent-turn", capture_template_variables=True):
             version.get_prompt_messages({"input": "Hi"})
-            wrap(lambda: "ok", type="tool", name="lookup")()
+            wrap(lambda: "ok", type="tool", name="lookup", capture_template_variables=True)()
 
     workflow = tracing.attrs("invoke_workflow")
     tool = tracing.attrs("execute_tool")
@@ -268,6 +272,189 @@ def test_tags_workflow_spans_with_the_active_version_and_the_variables_rendered_
     assert workflow_event[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == '{"input":"Hi"}'
     [tool_event] = tracing.statsig.by_value("execute_tool")
     assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in tool_event
+
+
+@pytest.mark.parametrize("options", [{}, {"capture_template_variables": False}])
+def test_wrap_workflow_spans_leave_template_variables_off_without_input_capture(
+    tracing, options
+):
+    version = make_version("version-3", "v3")
+    prompt = Prompt("support_agent", version, [], StatsigUser(user_id="user-1"))
+
+    with prompt.with_live():
+        wrap(
+            lambda: version.get_prompt_messages({"input": "Hi"}),
+            type="workflow",
+            name="agent-turn",
+            **options,
+        )()
+
+    workflow = tracing.attrs("invoke_workflow")
+    assert workflow[STATSIG_ATTR_LLM_PROMPT_VERSION_ID] == "version-3"
+    assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in workflow
+    [workflow_event] = tracing.statsig.by_value("invoke_workflow")
+    assert workflow_event[STATSIG_ATTR_LLM_PROMPT_VERSION_ID] == "version-3"
+    assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in workflow_event
+
+
+@pytest.mark.parametrize("options", [{}, {"capture_template_variables": False}])
+def test_start_workflow_leaves_template_variables_off_without_input_capture(tracing, options):
+    version = make_version("version-3", "v3")
+    prompt = Prompt("support_agent", version, [], StatsigUser(user_id="user-1"))
+
+    with prompt.with_live():
+        with start_workflow("agent-turn", **options):
+            version.get_prompt_messages({"input": "Hi"})
+
+    workflow = tracing.attrs("invoke_workflow")
+    assert workflow[STATSIG_ATTR_LLM_PROMPT_VERSION_ID] == "version-3"
+    assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in workflow
+    [workflow_event] = tracing.statsig.by_value("invoke_workflow")
+    assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in workflow_event
+
+
+def test_wrap_workflow_spans_record_template_variables_on_opt_in(tracing):
+    version = make_version("version-3", "v3")
+    prompt = Prompt("support_agent", version, [], StatsigUser(user_id="user-1"))
+
+    with prompt.with_live():
+        wrap(
+            lambda: version.get_prompt_messages({"input": "Hi"}),
+            type="workflow",
+            name="agent-turn",
+            capture_template_variables=True,
+        )()
+
+    assert tracing.attrs("invoke_workflow")[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == (
+        '{"input":"Hi"}'
+    )
+    [workflow_event] = tracing.statsig.by_value("invoke_workflow")
+    assert workflow_event[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == '{"input":"Hi"}'
+
+
+ANTHROPIC_RESPONSE: Dict[str, Any] = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-test",
+    "content": [{"type": "text", "text": "Hello"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 3, "output_tokens": 1},
+}
+
+
+def openai_client(capture: GenAICaptureOptions):
+    return wrap_openai(MockOpenAI(), WrapOpenAIOptions(capture))
+
+
+def template_variables_by_span(tracing: Tracing) -> Dict[str, Optional[str]]:
+    """Keyed by workflow name for workflow spans, and by span name for the others."""
+    result: Dict[str, Optional[str]] = {}
+    for span in tracing.spans():
+        attrs = dict(span.attributes or {})
+        key = attrs.get("statsig.gen_ai.workflow.name") or span.name
+        result[str(key)] = attrs.get(STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES)
+    return result
+
+
+@pytest.mark.parametrize(
+    "capture",
+    [GenAICaptureOptions(capture_input_messages=True), GenAICaptureOptions(capture_all=True)],
+    ids=["capture_input_messages", "capture_all"],
+)
+def test_workflow_spans_record_template_variables_when_a_model_call_inside_captures_input(
+    tracing, capture
+):
+    version = make_version("version-3", "v3")
+    prompt = Prompt("support_agent", version, [], StatsigUser(user_id="user-1"))
+    client = openai_client(capture)
+
+    def turn():
+        version.get_prompt_messages({"input": "Hi"})
+        ask(client, "gpt-4")
+
+    with prompt.with_live():
+        wrap(turn, type="workflow", name="agent-turn")()
+
+    assert template_variables_by_span(tracing) == {
+        "chat gpt-4": '{"input":"Hi"}',
+        "agent-turn": '{"input":"Hi"}',
+    }
+    [workflow_event] = tracing.statsig.by_value("invoke_workflow")
+    assert workflow_event[STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES] == '{"input":"Hi"}'
+
+
+def test_workflow_spans_follow_input_capture_of_anthropic_calls(tracing):
+    version = make_version("version-3", "v3")
+    prompt = Prompt("support_agent", version, [], StatsigUser(user_id="user-1"))
+    capture = GenAICaptureOptions(capture_input_messages=True)
+    client = wrap_anthropic(
+        MockAnthropic(ANTHROPIC_RESPONSE, stream_events_for(ANTHROPIC_RESPONSE)),
+        WrapOpenAIOptions(capture),
+    )
+
+    with prompt.with_live():
+        with start_workflow("agent-turn"):
+            version.get_prompt_messages({"input": "Hi"})
+            client.messages.create(model="claude-test", max_tokens=10, messages=[])
+
+    assert template_variables_by_span(tracing)["agent-turn"] == '{"input":"Hi"}'
+
+
+def test_workflow_spans_leave_template_variables_off_when_the_model_calls_capture_no_input(
+    tracing,
+):
+    version = make_version("version-3", "v3")
+    prompt = Prompt("support_agent", version, [], StatsigUser(user_id="user-1"))
+    client = openai_client(GenAICaptureOptions(capture_output_messages=True))
+
+    with prompt.with_live():
+        with start_workflow("agent-turn"):
+            version.get_prompt_messages({"input": "Hi"})
+            ask(client, "gpt-4")
+
+    assert template_variables_by_span(tracing) == {"chat gpt-4": None, "agent-turn": None}
+
+
+def test_capture_template_variables_false_overrides_input_capture(tracing):
+    version = make_version("version-3", "v3")
+    prompt = Prompt("support_agent", version, [], StatsigUser(user_id="user-1"))
+    client = openai_client(GenAICaptureOptions(capture_all=True))
+
+    with prompt.with_live():
+        with start_workflow("agent-turn", capture_template_variables=False):
+            version.get_prompt_messages({"input": "Hi"})
+            ask(client, "gpt-4")
+
+    assert template_variables_by_span(tracing) == {
+        "chat gpt-4": '{"input":"Hi"}',
+        "agent-turn": None,
+    }
+    [workflow_event] = tracing.statsig.by_value("invoke_workflow")
+    assert workflow_event[STATSIG_ATTR_LLM_PROMPT_VERSION_ID] == "version-3"
+    assert STATSIG_ATTR_LLM_PROMPT_TEMPLATE_VARIABLES not in workflow_event
+
+
+def test_follows_input_capture_in_the_workflows_around_a_model_call_not_beside_it(tracing):
+    version = make_version("version-3", "v3")
+    prompt = Prompt("support_agent", version, [], StatsigUser(user_id="user-1"))
+    client = openai_client(GenAICaptureOptions(capture_input_messages=True))
+    inner = wrap(lambda: ask(client, "gpt-4"), type="workflow", name="inner")
+
+    with prompt.with_live():
+        with start_workflow("outer"):
+            version.get_prompt_messages({"input": "Hi"})
+            wrap(lambda: "ok", type="workflow", name="no-calls")()
+            wrap(inner, type="tool", name="lookup")()
+
+    assert template_variables_by_span(tracing) == {
+        "no-calls": None,
+        "chat gpt-4": '{"input":"Hi"}',
+        "inner": '{"input":"Hi"}',
+        "execute_tool": None,
+        "outer": '{"input":"Hi"}',
+    }
 
 
 def test_sets_statsig_context_with_user_and_activity_id(tracing):

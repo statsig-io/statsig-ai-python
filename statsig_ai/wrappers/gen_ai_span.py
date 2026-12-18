@@ -17,7 +17,7 @@ from ..otel.conventions import (
     StatsigSpanType,
 )
 from ..otel.environment_context import get_environment_span_attrs_from_context
-from ..otel.prompt_context import get_prompt_span_attrs_from_context
+from ..otel.prompt_context import get_prompt_span_attrs_from_context, record_input_capture
 from ..otel.statsig_context import get_statsig_span_attrs_from_context
 from .configs import WrapOpenAIOptions
 from .span_telemetry import SpanTelemetry
@@ -52,13 +52,12 @@ def start_gen_ai_span(
         ctx = otel_context.set_value(STATSIG_CTX_KEY_LLM_ROOT, span_name, ctx)
         statsig_attrs[STATSIG_ATTR_SPAN_LLM_ROOT] = STATSIG_SPAN_LLM_ROOT_VALUE
 
+    capture_input = capture_options.capture_all or capture_options.capture_input_messages
+    if capture_input:
+        # Lets the workflow spans around this call record the variables too.
+        record_input_capture(ctx)
     statsig_attrs.update(
-        get_prompt_span_attrs_from_context(
-            ctx,
-            include_template_variables=(
-                capture_options.capture_all or capture_options.capture_input_messages
-            ),
-        )
+        get_prompt_span_attrs_from_context(ctx, include_template_variables=capture_input)
     )
     statsig_attrs.update(get_statsig_span_attrs_from_context(ctx) or {})
     statsig_attrs.update(get_environment_span_attrs_from_context(ctx) or {})

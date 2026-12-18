@@ -174,9 +174,9 @@ async def run_turn(question: str) -> str:
     return response.choices[0].message.content
 ```
 
-Each span records `statsig.span.type=gen_ai`, `statsig.span.gen_ai.type` (`workflow` or `tool`), and the name as `statsig.gen_ai.workflow.name` or `statsig.gen_ai.tool.name`. `tool_type` is recorded as `gen_ai.tool.type`, and `attributes` adds your own. `user` and `activity_id` set the Statsig context for the call, as `statsig_context` does. If the function raises, the span records the exception and an `ERROR` status, and the exception is raised again. Like a wrapped model call, each call also logs a `statsig::gen_ai` event with the span's attributes.
+Each span records `statsig.span.type=gen_ai`, `statsig.span.gen_ai.type` (`workflow` or `tool`), and the name as `statsig.gen_ai.workflow.name` or `statsig.gen_ai.tool.name`. `tool_type` is recorded as `gen_ai.tool.type`, and `attributes` adds your own. `user` and `activity_id` set the Statsig context for the call, as `statsig_context` does. On a workflow span, `capture_template_variables` decides whether it records the variables of a prompt rendered inside it (see [Tagging calls with a prompt version](#tagging-calls-with-a-prompt-version)). If the function raises, the span records the exception and an `ERROR` status, and the exception is raised again. Like a wrapped model call, each call also logs a `statsig::gen_ai` event with the span's attributes.
 
-To trace a block of code instead of a function, run it inside `start_workflow`. It opens an `invoke_workflow` span marked `statsig.span.llm_root=1`, and takes `user`, `activity_id` and `attributes`. It works in sync code and inside `async def`, and an exception raised in the block is recorded on the span and propagates.
+To trace a block of code instead of a function, run it inside `start_workflow`. It opens an `invoke_workflow` span marked `statsig.span.llm_root=1`, and takes `user`, `activity_id`, `attributes` and `capture_template_variables` (see [Tagging calls with a prompt version](#tagging-calls-with-a-prompt-version)). It works in sync code and inside `async def`, and an exception raised in the block is recorded on the span and propagates.
 
 ```python
 from statsig_ai import StatsigUser, start_workflow
@@ -217,10 +217,10 @@ with statsig_user_context(user):
 
 Run the code that renders and sends a prompt inside `prompt.with_live()`, or `prompt.with_version(version)` for a Candidate. Wrapped OpenAI calls and `wrap` spans inside it get `statsig.llm.prompt_name`, `statsig.llm.prompt_version` and `statsig.llm.prompt_version_id`, which Statsig uses to attribute online eval grades to a version. Spans inside it are also tagged with the user you passed to `get_prompt`, as with `statsig_user_context`.
 
-The variables you pass to `get_prompt_messages` are recorded as `statsig.llm.prompt_template_variables` (JSON), so the request can be re-run on another version. Model call spans only record them when input capture is on (`capture_all` or `capture_input_messages`), and only for the version the scope is for. Render the prompt inside the scope, before the call. Workflow spans record the variables rendered inside them, so start the workflow inside the version scope.
+The variables you pass to `get_prompt_messages` can be recorded as `statsig.llm.prompt_template_variables` (JSON), so the request can be re-run on another version. They usually hold what your users typed, so they follow input capture, and they're only recorded for the version the scope is for. Model call spans record them only when input capture is on (`capture_all` or `capture_input_messages`); render the prompt inside the scope, before the call. A workflow span records the variables rendered inside it when a wrapped model call inside it has input capture on; start the workflow inside the version scope. Pass `capture_template_variables=True` or `False` to `wrap()` or `start_workflow()` to record them or leave them off whatever the capture options. Tool spans never record them. `Eval()` record and scorer spans always record them, since they hold dataset inputs.
 
 ```python
-from statsig_ai import GenAICaptureOptions, WrapOpenAIOptions, wrap_openai
+from statsig_ai import GenAICaptureOptions, WrapOpenAIOptions, start_workflow, wrap_openai
 
 openai = wrap_openai(OpenAI(), WrapOpenAIOptions(GenAICaptureOptions(capture_input_messages=True)))
 prompt = statsig_ai.get_prompt(user, "support_bot")
@@ -230,6 +230,13 @@ with prompt.with_live() as version:
         model=version.get_model(),
         messages=version.get_prompt_messages({"input": user_input}),
     )
+
+with prompt.with_live() as version:
+    with start_workflow("support_turn"):
+        response = openai.chat.completions.create(
+            model=version.get_model(),
+            messages=version.get_prompt_messages({"input": user_input}),
+        )
 ```
 
 To tag spans with the prompt name and user but no version, use `with prompt.with_context():`.

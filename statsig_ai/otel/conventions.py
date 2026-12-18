@@ -22,6 +22,7 @@ STATSIG_CTX_KEY_ACTIVE_PROMPT = "statsig.active_prompt"
 STATSIG_CTX_KEY_ACTIVE_PROMPT_VERSION = "statsig.active_prompt_version"
 STATSIG_CTX_KEY_ACTIVE_PROMPT_VERSION_ID = "statsig.active_prompt_version_id"
 STATSIG_CTX_KEY_ACTIVE_PROMPT_TEMPLATE = "statsig.active_prompt_template"
+STATSIG_CTX_KEY_WORKFLOW_INPUT_CAPTURE = "statsig.workflow_input_capture"
 STATSIG_CTX_KEY_ACTIVE_USER = "statsig.active_user"
 STATSIG_CTX_KEY_ACTIVE_ENVIRONMENT = "statsig.active_environment"
 # Set by the outermost LLM span (a model call, or a workflow span) so the model
