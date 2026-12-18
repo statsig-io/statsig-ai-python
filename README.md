@@ -53,6 +53,8 @@ for candidate in agent_config.get_candidates():
     print(candidate.get_root().get_name())
 ```
 
+`get_prompt_messages(variables)` renders the version's messages with your template variables, using [Mustache](https://mustache.github.io/mustache.5.html) like the Node SDK. Template variables should be plain data: strings, numbers, booleans, `None`, dicts and lists. Templates read dict keys and list indexes, so `{{user.name}}` renders the `name` key when `user` is a dict, and renders empty when it's any other object. Other objects render as their string form, and callables render empty. Convert dataclasses, models and other objects to dicts before rendering.
+
 To grade a run, pass the version's root to `log_eval_grade`. Grades for the live version's root are logged with `is_live` set to `true`, and grades for a candidate's root with `false`.
 
 ```python

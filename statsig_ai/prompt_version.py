@@ -1,4 +1,5 @@
 import copy
+from collections.abc import Mapping
 from typing import Any, Dict, List, TypedDict
 
 from statsig_python_core import DynamicConfig
@@ -88,6 +89,12 @@ class PromptVersion:
         return copy.deepcopy(self._prompt_variant.get_object(key, fallback))
 
     def get_prompt_messages(self, params: PromptParams) -> List[PromptMessage]:
+        """
+        Renders the version's messages with params as Mustache template variables,
+        like the Node SDK. Variables should be plain data: strings, numbers, bools,
+        None, dicts and lists. Templates read dict keys and list indexes, so a name
+        that points at an attribute of any other object renders as "".
+        """
         prompts = self._prompt_variant.get_array(
             "prompts", [{"role": "system", "content": ""}]
         )
@@ -102,11 +109,43 @@ class PromptVersion:
 def _render_mustache(template: str, params: PromptParams) -> str:
     """
     Renders a prompt template like the Node SDK's mustache.js call: values are
-    inserted as-is, without HTML escaping, and missing ones render as "".
+    inserted as-is, without HTML escaping, and missing ones render as "". The
+    template sees a plain-data copy of the params (see _to_plain_data).
     """
     return combustache.render(
-        template, params, stringify=_to_js_string, escape=lambda text: text
+        template, _to_plain_data(params), stringify=_to_js_string, escape=lambda text: text
     )
+
+
+def _to_plain_data(value: Any) -> Any:
+    """
+    Copies a template variable as plain data, so templates read dict keys and
+    list indexes of the copy and never the caller's own objects. Mappings become
+    dicts, and lists and tuples become lists. Instances of str, int and float
+    subclasses, such as enum members, become the built-in value. None and bools
+    stay as they are. A callable becomes None, so a name that points at one
+    renders as "". Any other value becomes its string form.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, Mapping):
+        return {_to_plain_key(key): _to_plain_data(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_plain_data(item) for item in value]
+    if callable(value):
+        return None
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    return str(value)
+
+
+def _to_plain_key(key: Any) -> Any:
+    plain = _to_plain_data(key)
+    return plain if plain is None or isinstance(plain, (str, int, float)) else str(key)
 
 
 def _to_js_string(value: Any) -> str:

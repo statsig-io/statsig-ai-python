@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Any
 
 MISSING = object()
@@ -53,28 +54,22 @@ class Ctx:
 
     @staticmethod
     def deep_get(item: Any, key: str) -> Any:
-        # if the item is a callable we should be retrieving from its result
-        try:
-            item = item()
-        except TypeError:
-            pass
+        # Changed in statsig_ai (see README.md): only mapping keys and list,
+        # tuple and string indexes are read. Upstream also calls a callable
+        # item and falls back to getattr.
 
         # try getting a value from a Mapping
-        try:
-            return item[key]
-        except KeyError:
-            return MISSING
-        except TypeError:
-            pass
+        if isinstance(item, Mapping):
+            try:
+                return item[key]
+            except KeyError:
+                return MISSING
 
         # try indexing into the item like a Sequence
-        try:
-            idx = int(key)
-            return item[idx]
-        except IndexError:
-            return MISSING
-        except ValueError:
-            pass
+        if isinstance(item, (list, tuple, str)):
+            try:
+                return item[int(key)]
+            except (IndexError, ValueError):
+                return MISSING
 
-        # simple getattr for all other cases
-        return getattr(item, key, MISSING)
+        return MISSING

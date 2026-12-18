@@ -1,3 +1,8 @@
+import datetime
+import os
+import uuid
+from enum import Enum, IntEnum
+from types import MappingProxyType
 from typing import Any, Dict, List
 
 import pytest
@@ -114,6 +119,127 @@ def test_numbers_and_booleans_render_like_mustache_js():
     template = "{{int}} {{zero}} {{float}} {{whole_float}} {{yes}} {{no}} [{{none}}] {{list}}"
 
     assert render(template, params) == "3 0 2.5 1 true false [] a,1,true,"
+
+
+class Account:
+    """An object passed as a template variable."""
+
+    def __init__(self) -> None:
+        self.name = "Ada"
+        self._token = "private"
+        self.resets = 0
+
+    def reset(self) -> str:
+        self.resets += 1
+        return "reset"
+
+    def __str__(self) -> str:
+        return "Account"
+
+
+class Label(str):
+    calls = 0
+
+    def shout(self) -> str:
+        Label.calls += 1
+        return self.upper()
+
+
+class Color(str, Enum):
+    RED = "red"
+
+
+class Level(IntEnum):
+    HIGH = 3
+
+
+ENV_NAME = "STATSIG_AI_TEMPLATE_TEST_VALUE"
+# Attribute paths to os.environ: from a method of an object, and from a str or list.
+FROM_FUNCTION = "__init__.__globals__.os.environ." + ENV_NAME
+FROM_BUILTINS = (
+    "__iter__.__reduce__.0.__self__.__spec__.__init__.__globals__.sys.modules.os.environ."
+    + ENV_NAME
+)
+
+
+def test_objects_render_as_their_string_form_and_their_members_render_empty(monkeypatch):
+    monkeypatch.setenv(ENV_NAME, "from-env")
+    assert os.environ[ENV_NAME] == "from-env"
+    params = {
+        "account": Account(),
+        "id": uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        "day": datetime.date(2026, 12, 18),
+    }
+    template = (
+        "{{account}}[{{account.name}}][{{account._token}}][{{account." + FROM_FUNCTION + "}}]"
+        " {{id}}[{{id.hex}}] {{day}}[{{day.year}}]"
+    )
+
+    assert render(template, params) == (
+        "Account[][][] 12345678-1234-5678-1234-567812345678[] 2026-12-18[]"
+    )
+
+
+def test_methods_of_objects_are_not_called():
+    account = Account()
+    params = {"account": account}
+
+    assert render("[{{account.reset}}][{{#account.reset}}x{{/account.reset}}]", params) == "[][]"
+    assert account.resets == 0
+
+
+def test_str_and_int_subclasses_render_as_the_built_in_value(monkeypatch):
+    monkeypatch.setenv(ENV_NAME, "from-env")
+    Label.calls = 0
+    params = {"label": Label("hi"), "color": Color.RED, "level": Level.HIGH}
+    template = (
+        "{{label}}[{{label.shout}}][{{label." + FROM_FUNCTION + "}}]"
+        " {{color}}[{{color.value}}][{{color.name}}] {{level}}[{{level.name}}]"
+    )
+
+    assert render(template, params) == "hi[][] red[][] 3[]"
+    assert Label.calls == 0
+
+
+def test_names_read_only_keys_and_indexes_of_plain_values(monkeypatch):
+    monkeypatch.setenv(ENV_NAME, "from-env")
+    params = {"name": "Ada", "count": 3, "items": ["a", "b"], "user": {"name": "Ada"}}
+    template = (
+        "[{{name.__doc__}}][{{name.__len__}}][{{name.upper}}][{{name." + FROM_BUILTINS + "}}]"
+        "[{{count.real}}][{{count.__class__}}]"
+        "[{{items.__len__}}][{{items.copy}}][{{items." + FROM_BUILTINS + "}}]"
+        "[{{user.__class__}}][{{user.keys}}][{{user.name." + FROM_BUILTINS + "}}]"
+        "[{{items.0}}][{{name.0}}][{{user.name}}]"
+    )
+
+    assert render(template, params) == "[]" * 12 + "[a][A][Ada]"
+
+
+def test_methods_of_a_list_variable_leave_the_callers_list_unchanged():
+    items = ["a", "b", "c"]
+    template = "[{{items.pop}}][{{#items.clear}}x{{/items.clear}}][{{items.reverse}}]"
+
+    assert render(template, {"items": items}) == "[][][]"
+    assert items == ["a", "b", "c"]
+
+
+def test_callables_render_empty():
+    params = {
+        "greet": lambda: "hi",
+        "shout": lambda text: text.upper(),
+        "user": {"name": lambda: "Ada"},
+        "items": [lambda: "first", "second"],
+    }
+    template = "[{{greet}}][{{#shout}}hi{{/shout}}][{{user.name}}][{{items.0}}][{{items.1}}]"
+
+    assert render(template, params) == "[][][][][second]"
+
+
+def test_mappings_and_tuples_render_like_dicts_and_lists():
+    params = {"user": MappingProxyType({"name": "Ada"}), "pair": ("a", "b"), "ids": {1: "one"}}
+    template = "{{user.name}} {{pair.1}} {{#pair}}[{{.}}]{{/pair}} {{pair}} {{ids}}"
+
+    assert render(template, params) == "Ada b [a][b] a,b {1: 'one'}"
 
 
 def test_renders_each_message_and_keeps_its_role():
