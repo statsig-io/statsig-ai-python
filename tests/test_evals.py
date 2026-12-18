@@ -11,6 +11,8 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 from pydantic import Field
+
+from exception_assertions import assert_exception_details
 from pytest_httpserver import HTTPServer
 from statsig_ai import (
     Eval,
@@ -2340,8 +2342,10 @@ def test_eval_marks_the_record_span_as_failed_when_the_task_raises(
 ):
     mock_scrapi = eval_setup
 
+    error = ValueError("Task failed")
+
     def task(input):
-        raise ValueError("Task failed")
+        raise error
 
     result = run_eval("failing", data=[{"input": "Boom"}], task=task, scorer=lambda args: 1)
 
@@ -2353,6 +2357,8 @@ def test_eval_marks_the_record_span_as_failed_when_the_task_raises(
     record_span = tracing.span(record.span_id)
     assert record_span.status.status_code == StatusCode.ERROR
     assert record_span.status.description == "Task failed"
+    # Record spans keep the exception's message and stack trace.
+    assert_exception_details(record_span, None, error)
     assert tracing.children(record.span_id) == []
 
     [payload_record] = mock_scrapi.get_eval_payloads()[0]["results"]

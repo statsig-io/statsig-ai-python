@@ -28,6 +28,7 @@ class SpanTelemetry:
         provider_name: Optional[str] = None,
         max_json_chars: int = MAX_JSON_CHARS,
         resources: Optional[StatsigResourceAttributes] = None,
+        capture_exception_details: bool = False,
     ):
         self.span = span
         self.span_name = span_name
@@ -36,6 +37,10 @@ class SpanTelemetry:
         self.metadata: Dict[str, str] = {}
         self.ended = False
         self.start_time = time.perf_counter()
+        # Whether record_exception() and fail() record an exception's message and stack trace,
+        # as well as its type. Exception text can hold user input, such as a provider error that
+        # quotes the request, so it's off unless the integrator opted in.
+        self.capture_exception_details = capture_exception_details
 
         self.metadata["span.name"] = span_name
         # Model call spans name their provider. wrap() spans have none.
@@ -97,8 +102,26 @@ class SpanTelemetry:
         self.set_attributes({"statsig.gen_ai.server.time_to_first_token_ms": round(elapsed * 1000)})
 
     def record_exception(self, error: Any) -> None:
-        # Like the Node SDK, the span gets OpenTelemetry's `exception` event, and the
-        # type and message go in the event metadata only, not in the span attributes.
+        """Adds an `exception` event to the span and `exception.type` to the statsig::gen_ai event.
+
+        By default the span event holds only `exception.type`. With capture_exception_details,
+        it's OpenTelemetry's event, which also holds the message and stack trace, and the
+        statsig::gen_ai event gets `exception.message`. Like the Node SDK, the type and message
+        go in the event metadata only, not in the span attributes.
+        """
+        # Node reads error.name, then the constructor's name. In Python both are the class name.
+        exception_type = None if error is None else type(error).__name__
+        if exception_type:
+            self.metadata["exception.type"] = exception_type
+
+        if not self.capture_exception_details:
+            if isinstance(error, BaseException):
+                # The type only, named the way record_exception() names it.
+                self.span.add_event("exception", {"exception.type": otel_exception_type(error)})
+            elif exception_type:
+                self.span.add_event("exception", {"exception.type": exception_type})
+            return
+
         if isinstance(error, BaseException):
             self.span.record_exception(error)
         elif isinstance(error, str):
@@ -106,8 +129,6 @@ class SpanTelemetry:
             # only takes exceptions.
             self.span.add_event("exception", {"exception.message": error})
 
-        # Node reads error.name, then the constructor's name. In Python both are the class name.
-        exception_type = None if error is None else type(error).__name__
         message = getattr(error, "message", None)
         if message is None:
             if isinstance(error, str):
@@ -115,14 +136,19 @@ class SpanTelemetry:
             elif isinstance(error, BaseException):
                 # A JavaScript Error always has a message. str() is Python's equivalent.
                 message = str(error)
-
-        if exception_type:
-            self.metadata["exception.type"] = exception_type
         if message:
             self.metadata["exception.message"] = js_string(message)
 
     def fail(self, error: Any) -> None:
+        """Records `error` with record_exception() and marks the span ERROR.
+
+        By default the status has no description. With capture_exception_details, it's the
+        exception's message, also recorded as `span.status_message` on the statsig::gen_ai event.
+        """
         self.record_exception(error)
+        if not self.capture_exception_details:
+            self.set_status({"code": StatusCode.ERROR})
+            return
         # Node: error?.message ?? String(error)
         message = getattr(error, "message", None)
         self.set_status(
@@ -181,6 +207,13 @@ class SpanTelemetry:
             custom_ids[STATSIG_ATTR_ACTIVITY_ID] = statsig_ctx.activity_id
 
         return StatsigUser(user_id=GEN_AI_EVENT_USER_ID, custom_ids=custom_ids)
+
+
+def otel_exception_type(error: BaseException) -> str:
+    """The `exception.type` that OpenTelemetry's Span.record_exception() records."""
+    module = type(error).__module__
+    qualname = type(error).__qualname__
+    return f"{module}.{qualname}" if module and module != "builtins" else qualname
 
 
 def get_resources_for_event_user() -> StatsigResourceAttributes:

@@ -418,12 +418,18 @@ def _start_record_trace(
     Runs the block in a new root workflow span, so every record gets its own trace
     even when Eval() is called inside another span. Only the active span is removed
     from the context; the user, prompt and environment stay. Yields the trace and
-    span IDs of the record span. Record and scorer spans keep the template variables:
-    they hold dataset inputs, not live user input.
+    span IDs of the record span. Record and scorer spans keep the template variables
+    and the message and stack trace of an exception: they hold dataset inputs, not
+    live user input, and a failed record sends Statsig no other reason for the failure.
     """
     token = otel_context.attach(trace.set_span_in_context(trace.INVALID_SPAN))
     try:
-        with start_workflow(name, attributes=attributes, capture_template_variables=True):
+        with start_workflow(
+            name,
+            attributes=attributes,
+            capture_template_variables=True,
+            capture_exception_details=True,
+        ):
             yield _get_active_span_ids()
     finally:
         otel_context.detach(token)
@@ -436,6 +442,7 @@ def _start_scorer_span(scorer_name: str, score: Callable[[], Awaitable[T]]) -> A
         name=scorer_name,
         attributes={STATSIG_ATTR_EVAL_SCORER_NAME: scorer_name},
         capture_template_variables=True,
+        capture_exception_details=True,
     )()
 
 

@@ -41,6 +41,7 @@ from statsig_ai.otel.conventions import (
 from statsig_ai.otel.singleton import OtelSingleton
 from statsig_ai.wrappers import span_telemetry
 
+from exception_assertions import assert_exception_details, assert_only_the_exception_type
 from mock_gemini import (
     Behavior,
     Blob,
@@ -677,6 +678,37 @@ def assert_failed(tracing: Tracing, error: Exception) -> None:
     assert metadata["span.status_code"] == "ERROR"
     assert metadata["exception.type"] == type(error).__name__
     assert metadata["exception.message"] == str(error)
+
+
+@pytest.mark.parametrize(
+    "capture, records_details",
+    [
+        (GenAICaptureOptions(), False),
+        (GenAICaptureOptions(capture_input_messages=True), False),
+        (GenAICaptureOptions(capture_exception_details=True), True),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_failed_call_records_exception_details_only_on_opt_in(
+    tracing, capture, records_details, stream
+):
+    error = GeminiAPIError("400 INVALID_ARGUMENT: jane@example.com")
+    behavior = (
+        Behavior(chunks=STREAM_CHUNKS[:1], stream_error=error) if stream else Behavior(error=error)
+    )
+    client, _ = wrapped(behavior, capture)
+
+    with pytest.raises(GeminiAPIError):
+        if stream:
+            list(client.models.generate_content_stream(model="gemini-test", contents="Hi"))
+        else:
+            client.models.generate_content(model="gemini-test", contents="Hi")
+
+    [metadata] = tracing.statsig.events
+    if records_details:
+        assert_exception_details(tracing.only_span(), metadata, error)
+    else:
+        assert_only_the_exception_type(tracing.only_span(), metadata, error)
 
 
 def test_a_failed_call_records_the_error_and_raises_it_again(tracing):

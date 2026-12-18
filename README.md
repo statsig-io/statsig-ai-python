@@ -84,6 +84,16 @@ openai = wrap_openai(
 )
 ```
 
+#### Failed calls
+
+When a wrapped model call fails, its span is marked `ERROR` and gets an `exception` event. Exception messages can quote the request or hold what your users typed, so by default the span records only the exception's type (`exception.type`): no status description, `exception.message` or `exception.stacktrace`. To record the message and stack trace too, set `capture_exception_details=True` in `GenAICaptureOptions` (`capture_all` includes it). `wrap()` and `start_workflow()` take `capture_exception_details` for workflow and tool spans (see [Tracing workflows and tools](#tracing-workflows-and-tools)), and `Eval()` record and scorer spans always record them, since they run on dataset inputs.
+
+```python
+openai = wrap_openai(
+    OpenAI(), WrapOpenAIOptions(GenAICaptureOptions(capture_exception_details=True))
+)
+```
+
 ### Tracing Gemini calls
 
 `wrap_gemini()` wraps a [google-genai](https://pypi.org/project/google-genai/) `Client`. It records `client.models.generate_content` and `generate_content_stream`, and their async versions on `client.aio.models`, as `generate_content <model>` spans with `gen_ai.provider.name=gcp.gen_ai`, and logs a `statsig::gen_ai` event for each call. It takes the same `WrapOpenAIOptions` as `wrap_openai()`. google-genai isn't a dependency of this SDK, so install it yourself.
@@ -176,9 +186,9 @@ async def run_turn(question: str) -> str:
     return response.choices[0].message.content
 ```
 
-Each span records `statsig.span.type=gen_ai`, `statsig.span.gen_ai.type` (`workflow` or `tool`), and the name as `statsig.gen_ai.workflow.name` or `statsig.gen_ai.tool.name`. `tool_type` is recorded as `gen_ai.tool.type`, and `attributes` adds your own. `user` and `activity_id` set the Statsig context for the call, as `statsig_context` does. On a workflow span, `capture_template_variables` decides whether it records the variables of a prompt rendered inside it (see [Tagging calls with a prompt version](#tagging-calls-with-a-prompt-version)). If the function raises, the span records the exception and an `ERROR` status, and the exception is raised again. Like a wrapped model call, each call also logs a `statsig::gen_ai` event with the span's attributes.
+Each span records `statsig.span.type=gen_ai`, `statsig.span.gen_ai.type` (`workflow` or `tool`), and the name as `statsig.gen_ai.workflow.name` or `statsig.gen_ai.tool.name`. `tool_type` is recorded as `gen_ai.tool.type`, and `attributes` adds your own. `user` and `activity_id` set the Statsig context for the call, as `statsig_context` does. On a workflow span, `capture_template_variables` decides whether it records the variables of a prompt rendered inside it (see [Tagging calls with a prompt version](#tagging-calls-with-a-prompt-version)). If the function raises, the span records the exception and an `ERROR` status, and the exception is raised again. By default it records only the exception's type; pass `capture_exception_details=True` to record the message and stack trace too (see [Failed calls](#failed-calls)). Like a wrapped model call, each call also logs a `statsig::gen_ai` event with the span's attributes.
 
-To trace a block of code instead of a function, run it inside `start_workflow`. It opens an `invoke_workflow` span marked `statsig.span.llm_root=1`, and takes `user`, `activity_id`, `attributes` and `capture_template_variables` (see [Tagging calls with a prompt version](#tagging-calls-with-a-prompt-version)). It works in sync code and inside `async def`, and an exception raised in the block is recorded on the span and propagates.
+To trace a block of code instead of a function, run it inside `start_workflow`. It opens an `invoke_workflow` span marked `statsig.span.llm_root=1`, and takes `user`, `activity_id`, `attributes`, `capture_template_variables` (see [Tagging calls with a prompt version](#tagging-calls-with-a-prompt-version)) and `capture_exception_details`. It works in sync code and inside `async def`, and an exception raised in the block is recorded on the span and propagates.
 
 ```python
 from statsig_ai import StatsigUser, start_workflow
@@ -262,13 +272,13 @@ with statsig_environment("staging_canary"):
 
 ### The `statsig::gen_ai` event
 
-Each wrapped model call and `wrap` span also logs a `statsig::gen_ai` event. Its value is the span name, and its metadata has the span's attributes plus `span.name`, `span.trace_id`, `span.span_id` and `duration` (whole milliseconds). Values are written as the Node SDK writes them, so events from both SDKs match. A list, tuple or dict attribute is recorded as compact JSON with non-ASCII text as is, as JavaScript's `JSON.stringify` writes it. It's capped at 40,000 UTF-16 code units (a JavaScript string's length), and its full length is in `<key>_len`. Booleans are written as `true` and `false`, and numbers as JavaScript prints them, for example `1` for `1.0`. An exception's type and message are recorded as `exception.type` and `exception.message` in the metadata, and as OpenTelemetry's `exception` event on the span.
+Each wrapped model call and `wrap` span also logs a `statsig::gen_ai` event. Its value is the span name, and its metadata has the span's attributes plus `span.name`, `span.trace_id`, `span.span_id` and `duration` (whole milliseconds). Values are written as the Node SDK writes them, so events from both SDKs match. A list, tuple or dict attribute is recorded as compact JSON with non-ASCII text as is, as JavaScript's `JSON.stringify` writes it. It's capped at 40,000 UTF-16 code units (a JavaScript string's length), and its full length is in `<key>_len`. Booleans are written as `true` and `false`, and numbers as JavaScript prints them, for example `1` for `1.0`. An exception's type is recorded as `exception.type` in the metadata, and in an `exception` event on the span. With `capture_exception_details`, its message is also recorded as `exception.message` and `span.status_message` in the metadata, and the span's event is OpenTelemetry's, with the message and stack trace.
 
 The event user's ID is always `statsig-ai-openai-wrapper`. Its custom IDs are the `service`, `version` and `environment` passed to `initialize_tracing` (or, without it, read from the environment variables above), and `statsig.activity_id` from the active `statsig_context`, each only when set. The context's user is recorded in the span attributes, not on the event user.
 
 ### Tracing evals
 
-When tracing is initialized with `initialize_tracing()`, `Eval()` and `EvalAsync()` give each record its own trace, even when they're called inside another span. The root span is a `workflow` span marked `statsig.span.llm_root=1` and `statsig.environment=eval`, with `statsig.eval.name`, `statsig.eval.run_name` and `statsig.eval.record_index`. Model calls the task makes through `wrap_openai()`, from an `async def` task or a plain function, are its children, and each scorer runs in its own child span with `statsig.eval.scorer_name`. If the task raises, the record span records the exception. Each result's `trace_id` and `span_id` are returned and sent to Statsig with the scores, and `Eval()` flushes the spans before it sends the results.
+When tracing is initialized with `initialize_tracing()`, `Eval()` and `EvalAsync()` give each record its own trace, even when they're called inside another span. The root span is a `workflow` span marked `statsig.span.llm_root=1` and `statsig.environment=eval`, with `statsig.eval.name`, `statsig.eval.run_name` and `statsig.eval.record_index`. Model calls the task makes through `wrap_openai()`, from an `async def` task or a plain function, are its children, and each scorer runs in its own child span with `statsig.eval.scorer_name`. If the task raises, the record span records the exception with its message and stack trace. Each result's `trace_id` and `span_id` are returned and sent to Statsig with the scores, and `Eval()` flushes the spans before it sends the results.
 
 Without `initialize_tracing()`, records aren't traced, but tasks and scorers still run with `statsig.environment=eval`.
 

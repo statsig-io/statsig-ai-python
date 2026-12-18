@@ -122,6 +122,9 @@ class BaseWrapper:
             span_name,
             provider_name="openai",
             max_json_chars=self._wrap_options.max_json_chars,
+            capture_exception_details=(
+                self._options.capture_all or self._options.capture_exception_details
+            ),
         )
         telemetry.set_attributes(attrs)
         return telemetry

@@ -71,6 +71,7 @@ class _WrapOptions:
     activity_id: Optional[str] = None
     tool_type: Optional[str] = None
     capture_template_variables: Optional[bool] = None
+    capture_exception_details: bool = False
 
 
 class _WrappedCall:
@@ -109,7 +110,9 @@ class _WrappedCall:
         }
         self.span: Span = tracer.start_span(op_name, context=ctx, attributes=start_attrs)
         self.ctx = trace.set_span_in_context(self.span, ctx)
-        self._telemetry = SpanTelemetry(self.span, op_name)
+        self._telemetry = SpanTelemetry(
+            self.span, op_name, capture_exception_details=options.capture_exception_details
+        )
         self._telemetry.set_attributes(attrs)
 
     def _include_template_variables(self) -> bool:
@@ -217,6 +220,7 @@ def wrap(
     activity_id: Optional[str] = None,
     tool_type: Optional[str] = None,
     capture_template_variables: Optional[bool] = None,
+    capture_exception_details: bool = False,
 ) -> Callable[P, R]: ...
 
 
@@ -231,6 +235,7 @@ def wrap(
     activity_id: Optional[str] = None,
     tool_type: Optional[str] = None,
     capture_template_variables: Optional[bool] = None,
+    capture_exception_details: bool = False,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]: ...
 
 
@@ -244,6 +249,7 @@ def wrap(
     activity_id: Optional[str] = None,
     tool_type: Optional[str] = None,
     capture_template_variables: Optional[bool] = None,
+    capture_exception_details: bool = False,
 ) -> Any:
     """
     Records each call of `fn` as an `invoke_workflow` (type="workflow") or
@@ -264,6 +270,13 @@ def wrap(
     they follow input capture: the span records them only if a wrapped model call
     inside it has `capture_all` or `capture_input_messages` on. True or False
     overrides that. Tool spans never record them.
+
+    When `fn` raises, the span is marked ERROR and gets an `exception` event with
+    `exception.type`. Exception messages can hold end-user input or identifiers, so
+    the message and stack trace are recorded only with
+    `capture_exception_details=True`: as the status description, in the `exception`
+    event, and as `exception.message` and `span.status_message` on the
+    `statsig::gen_ai` event.
     """
     if type not in _OP_NAME_BY_TYPE:
         raise ValueError(f"[Statsig] wrap() type must be 'workflow' or 'tool', got {type!r}")
@@ -275,6 +288,7 @@ def wrap(
         activity_id=activity_id,
         tool_type=tool_type,
         capture_template_variables=capture_template_variables,
+        capture_exception_details=capture_exception_details,
     )
     if fn is None:
         return lambda f: _wrap_function(f, options)
@@ -289,12 +303,14 @@ def start_workflow(
     attributes: Optional[Mapping[str, Any]] = None,
     activity_id: Optional[str] = None,
     capture_template_variables: Optional[bool] = None,
+    capture_exception_details: bool = False,
 ) -> Iterator[Span]:
     """
     Runs the block in an `invoke_workflow` span marked `statsig.span.llm_root=1`, the
     root of an LLM turn. Model calls inside it are its children and aren't marked as
     the root. Works with `with` in sync code and inside `async def`. An exception
-    raised in the block is recorded on the span and propagates.
+    raised in the block is recorded on the span and propagates. As with `wrap()`,
+    the span records only its type unless `capture_exception_details` is True.
 
     The span records the variables of a prompt rendered inside it as
     `statsig.llm.prompt_template_variables` when `capture_template_variables` is True,
@@ -312,6 +328,7 @@ def start_workflow(
             user=user,
             activity_id=activity_id,
             capture_template_variables=capture_template_variables,
+            capture_exception_details=capture_exception_details,
         )
     )
     try:

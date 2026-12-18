@@ -44,6 +44,7 @@ from statsig_ai.wrappers.anthropic_messages import (
     to_anthropic_input_messages,
 )
 
+from exception_assertions import assert_exception_details, assert_only_the_exception_type
 from mock_anthropic import MockAnthropic, MockAsyncAnthropic, SDKObject, stream_events_for
 
 INPUT = "gen_ai.input.messages"
@@ -346,6 +347,34 @@ def test_async_create_records_the_call(tracing):
     assert tracing.json(INPUT) == EXPECTED_INPUT
     assert tracing.json(OUTPUT) == EXPECTED_OUTPUT
     assert {k: v for k, v in tracing.attrs().items() if k in EXPECTED_USAGE} == EXPECTED_USAGE
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "capture, records_details",
+    [
+        (GenAICaptureOptions(), False),
+        (GenAICaptureOptions(capture_input_messages=True), False),
+        (GenAICaptureOptions(capture_exception_details=True), True),
+    ],
+)
+def test_errors_record_exception_details_only_on_opt_in(
+    tracing, is_async, capture, records_details
+):
+    mock, client = async_client(capture) if is_async else sync_client(capture)
+    error = RuntimeError("overloaded")
+    mock.messages.error = error
+
+    with pytest.raises(RuntimeError, match="overloaded"):
+        if is_async:
+            asyncio.run(client.messages.create(**make_request()))
+        else:
+            client.messages.create(**make_request())
+
+    if records_details:
+        assert_exception_details(tracing.span(), tracing.event(), error)
+    else:
+        assert_only_the_exception_type(tracing.span(), tracing.event(), error)
 
 
 @pytest.mark.parametrize("is_async", [False, True])

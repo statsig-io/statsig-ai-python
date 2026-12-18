@@ -19,6 +19,7 @@ from statsig_ai import GenAICaptureOptions, WrapOpenAIOptions, wrap_openai
 from statsig_ai.otel.singleton import OtelSingleton
 from statsig_ai.wrappers import span_telemetry
 
+from exception_assertions import assert_exception_details, assert_only_the_exception_type
 from mock_openai import AsyncMockOpenAI, MockOpenAI
 
 INPUT = "gen_ai.input.messages"
@@ -549,6 +550,63 @@ def test_embeddings_record_encoding_formats_as_a_list(tracing):
     attrs = tracing.attrs(tracing.model_span())
     assert json.loads(attrs["gen_ai.request.encoding_formats"]) == ["float"]
     assert attrs["gen_ai.embeddings.dimension.count"] == 256
+
+
+# ---------- Exception details on failed calls ----------
+
+EXCEPTION_CAPTURE_CASES = [
+    (GenAICaptureOptions(), False),
+    (
+        GenAICaptureOptions(
+            capture_input_messages=True,
+            capture_output_messages=True,
+            capture_system_instructions=True,
+            capture_tool_definitions=True,
+        ),
+        False,
+    ),
+    (GenAICaptureOptions(capture_exception_details=False), False),
+    (GenAICaptureOptions(capture_exception_details=True), True),
+    (GenAICaptureOptions(capture_all=True), True),
+]
+
+
+@pytest.mark.parametrize("capture, records_details", EXCEPTION_CAPTURE_CASES)
+@pytest.mark.parametrize("call", [chat, chat_async, chat_stream, chat_stream_async])
+def test_failed_calls_record_exception_details_only_on_opt_in(
+    tracing, call, capture, records_details
+):
+    error = RuntimeError("rate limited for jane@example.com")
+    mock_type = AsyncMockOpenAI if inspect.iscoroutinefunction(call) else MockOpenAI
+    client = wrapped(mock_type(error=error), capture)
+
+    with pytest.raises(RuntimeError):
+        run(call, client)
+
+    span = tracing.model_span()
+    if records_details:
+        assert_exception_details(span, tracing.event(span), error)
+    else:
+        assert_only_the_exception_type(span, tracing.event(span), error)
+
+
+@pytest.mark.parametrize("capture, records_details", EXCEPTION_CAPTURE_CASES)
+@pytest.mark.parametrize("call", [chat_stream, chat_stream_async])
+def test_streams_that_fail_record_exception_details_only_on_opt_in(
+    tracing, call, capture, records_details
+):
+    error = ConnectionError("stream reset after: Is checkout on?")
+    mock_type = AsyncMockOpenAI if inspect.iscoroutinefunction(call) else MockOpenAI
+    client = wrapped(mock_type(stream_error=error), capture)
+
+    with pytest.raises(ConnectionError):
+        run(call, client)
+
+    span = tracing.model_span()
+    if records_details:
+        assert_exception_details(span, tracing.event(span), error)
+    else:
+        assert_only_the_exception_type(span, tracing.event(span), error)
 
 
 # ---------- Messages on failed and streamed calls ----------

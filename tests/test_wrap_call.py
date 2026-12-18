@@ -8,6 +8,8 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
+from exception_assertions import assert_exception_details, assert_only_the_exception_type
+
 from statsig_ai import (
     GenAICaptureOptions,
     Prompt,
@@ -183,9 +185,11 @@ def test_records_tool_metadata_and_user_attributes_for_sync_functions(tracing):
 
 @pytest.mark.asyncio
 async def test_marks_spans_as_errors_when_wrapped_async_functions_raise(tracing):
+    error = ValueError("bad news")
+
     async def embed():
         await asyncio.sleep(0)
-        raise ValueError("bad news")
+        raise error
 
     wrapped = wrap(embed, type="workflow", name="embedding")
 
@@ -195,7 +199,6 @@ async def test_marks_spans_as_errors_when_wrapped_async_functions_raise(tracing)
     [span] = tracing.spans()
     assert span.name == "invoke_workflow"
     assert span.status.status_code == StatusCode.ERROR
-    assert span.status.description == "bad news"
     attrs = dict(span.attributes or {})
     assert attrs["statsig.gen_ai.workflow.name"] == "embedding"
     assert attrs[STATSIG_ATTR_GEN_AI_SPAN_TYPE] == StatsigGenAISpanType.WORKFLOW
@@ -205,6 +208,7 @@ async def test_marks_spans_as_errors_when_wrapped_async_functions_raise(tracing)
     assert event["value"] == "invoke_workflow"
     assert event["metadata"]["statsig.gen_ai.workflow.name"] == "embedding"
     assert event["metadata"]["span.status_code"] == "ERROR"
+    assert_only_the_exception_type(span, event["metadata"], error)
 
 
 def test_start_workflow_adds_llm_root_attribute_and_forwards_custom_attributes(tracing):
@@ -593,39 +597,117 @@ async def test_a_plain_function_returning_a_coroutine_keeps_the_span_open_until_
 
 
 def test_sync_errors_are_recorded_and_reraised(tracing):
+    error = RuntimeError("boom")
+
     @wrap(type="tool", name="explode")
     def explode():
-        raise RuntimeError("boom")
+        raise error
 
     with pytest.raises(RuntimeError, match="boom"):
         explode()
 
     span = tracing.span("execute_tool")
-    assert span.status.status_code == StatusCode.ERROR
-    assert span.status.description == "boom"
-    [exception] = span.events
-    assert exception.name == "exception"
-    assert (exception.attributes or {})["exception.type"] == "RuntimeError"
+    # Like the Node SDK, the type is only in the event metadata.
+    assert "exception.type" not in (span.attributes or {})
+    [event] = tracing.statsig.events
+    assert_only_the_exception_type(span, event["metadata"], error)
+
+
+def test_sync_errors_are_recorded_with_the_message_with_capture_exception_details(tracing):
+    error = RuntimeError("boom")
+
+    @wrap(type="tool", name="explode", capture_exception_details=True)
+    def explode():
+        raise error
+
+    with pytest.raises(RuntimeError, match="boom"):
+        explode()
+
+    span = tracing.span("execute_tool")
     # Like the Node SDK, the type and message are only in the event metadata.
     assert "exception.type" not in (span.attributes or {})
     assert "exception.message" not in (span.attributes or {})
-
     [event] = tracing.statsig.events
-    assert event["metadata"]["span.status_code"] == "ERROR"
-    assert event["metadata"]["exception.type"] == "RuntimeError"
-    assert event["metadata"]["exception.message"] == "boom"
+    assert_exception_details(span, event["metadata"], error)
+
+
+@pytest.mark.parametrize("capture_exception_details", [None, False, True])
+@pytest.mark.asyncio
+async def test_async_workflow_errors_record_details_only_on_opt_in(
+    tracing, capture_exception_details
+):
+    error = LookupError("no account for jane@example.com")
+    options: Dict[str, Any] = (
+        {}
+        if capture_exception_details is None
+        else {"capture_exception_details": capture_exception_details}
+    )
+
+    @wrap(type="workflow", name="lookup", **options)
+    async def lookup():
+        await asyncio.sleep(0)
+        raise error
+
+    with pytest.raises(LookupError):
+        await lookup()
+
+    span = tracing.span("invoke_workflow")
+    [event] = tracing.statsig.events
+    if capture_exception_details:
+        assert_exception_details(span, event["metadata"], error)
+    else:
+        assert_only_the_exception_type(span, event["metadata"], error)
+
+
+@pytest.mark.parametrize("capture_exception_details", [False, True])
+@pytest.mark.asyncio
+async def test_a_coroutine_returned_by_a_plain_function_records_details_only_on_opt_in(
+    tracing, capture_exception_details
+):
+    error = LookupError("no account for jane@example.com")
+
+    async def lookup():
+        raise error
+
+    wrapped = wrap(
+        lambda: lookup(),  # pylint: disable=unnecessary-lambda
+        type="tool",
+        name="lookup",
+        capture_exception_details=capture_exception_details,
+    )
+
+    with pytest.raises(LookupError):
+        await wrapped()
+
+    span = tracing.span("execute_tool")
+    [event] = tracing.statsig.events
+    if capture_exception_details:
+        assert_exception_details(span, event["metadata"], error)
+    else:
+        assert_only_the_exception_type(span, event["metadata"], error)
 
 
 def test_start_workflow_records_exceptions_and_lets_them_propagate(tracing):
+    error = KeyError("missing")
     with pytest.raises(KeyError):
         with start_workflow("turn"):
-            raise KeyError("missing")
+            raise error
 
     span = tracing.span("invoke_workflow")
-    assert span.status.status_code == StatusCode.ERROR
     assert [e.name for e in span.events] == ["exception"]
     [event] = tracing.statsig.events
-    assert event["metadata"]["span.status_code"] == "ERROR"
+    assert_only_the_exception_type(span, event["metadata"], error)
+
+
+def test_start_workflow_records_the_message_with_capture_exception_details(tracing):
+    error = KeyError("missing")
+    with pytest.raises(KeyError):
+        with start_workflow("turn", capture_exception_details=True):
+            raise error
+
+    span = tracing.span("invoke_workflow")
+    [event] = tracing.statsig.events
+    assert_exception_details(span, event["metadata"], error)
 
 
 def test_start_workflow_sets_the_statsig_context(tracing):

@@ -71,7 +71,13 @@ def start_gen_ai_span(
     }
     span = tracer.start_span(span_name, context=ctx, kind=SpanKind.CLIENT, attributes=start_attrs)
     telemetry = SpanTelemetry(
-        span, span_name, provider_name=provider_name, max_json_chars=options.max_json_chars
+        span,
+        span_name,
+        provider_name=provider_name,
+        max_json_chars=options.max_json_chars,
+        capture_exception_details=(
+            capture_options.capture_all or capture_options.capture_exception_details
+        ),
     )
     telemetry.set_attributes(attributes)
     return telemetry
